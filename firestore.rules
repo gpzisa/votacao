@@ -1,0 +1,167 @@
+rules_version = '2';
+
+// Regras de segurança da Votação da Galera.
+// Tudo que importa é checado AQUI no servidor, não no navegador.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Lista oficial de pessoas (id -> nome) ----------
+    function people() {
+      return {
+        'vilela': 'Vilela', 'flavio': 'Flávio', 'brum': 'Brum', 'claudio': 'Claudio',
+        'ednaldo': 'Ednaldo', 'felipe': 'Felipe', 'filipe': 'Filipe', 'john': 'John',
+        'jv': 'JV', 'kaiki': 'Kaíki', 'luiskayky': 'Luís kayky', 'mineiro': 'Mineiro',
+        'natanael': 'Natanael', 'nicolas': 'Nicolas', 'paulo': 'Paulo', 'pedro': 'Pedro',
+        'kalleb': 'Kalleb', 'barroso': 'Barroso', 'vitor': 'Vitor', 'weslley': 'Weslley'
+      };
+    }
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function isAdmin() { return signedIn() && exists(/databases/$(database)/documents/admins/$(me())); }
+    function isOwner() { return isAdmin() && get(/databases/$(database)/documents/admins/$(me())).data.owner == true; }
+    function isMember() { return signedIn() && exists(/databases/$(database)/documents/members/$(me())); }
+    function member() { return get(/databases/$(database)/documents/members/$(me())).data; }
+    function validPhone(p) { return p is string && p.matches('^[0-9]{10,13}$'); }
+    function onlyKeys(keys) { return request.resource.data.keys().hasOnly(keys); }
+
+    // ---------- Configuração inicial (primeiro dono) ----------
+    // Só pode ser criada UMA vez, junto com o documento de admin do dono.
+    match /config/setup {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && !exists(/databases/$(database)/documents/config/setup)
+        && onlyKeys(['ownerUid', 'at'])
+        && request.resource.data.ownerUid == me()
+        && request.resource.data.at == request.time
+        && getAfter(/databases/$(database)/documents/admins/$(me())).data.owner == true;
+      allow update, delete: if false;
+    }
+
+    // ---------- Nome da competição (qualquer admin muda, todo mundo lê) ----------
+    match /config/site {
+      allow read: if signedIn();
+      allow create, update: if isAdmin()
+        && onlyKeys(['name', 'updatedBy', 'at'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 60
+        && request.resource.data.updatedBy == me()
+        && request.resource.data.at == request.time;
+      allow delete: if false;
+    }
+
+    // ---------- Admins ----------
+    match /admins/{uid} {
+      allow read: if signedIn() && (uid == me() || isAdmin());
+      // Primeiro dono (durante a configuração inicial)
+      allow create: if signedIn() && uid == me()
+        && !exists(/databases/$(database)/documents/config/setup)
+        && getAfter(/databases/$(database)/documents/config/setup).data.ownerUid == me()
+        && onlyKeys(['owner', 'label', 'at'])
+        && request.resource.data.owner == true;
+      // Depois disso, só um dono dá ou tira permissão
+      allow create, update: if isOwner()
+        && onlyKeys(['owner', 'label', 'at'])
+        && request.resource.data.owner is bool
+        && request.resource.data.label is string && request.resource.data.label.size() <= 40;
+      allow delete: if isOwner() && uid != me();
+    }
+
+    // ---------- Pedidos de acesso (um por dispositivo) ----------
+    match /requests/{uid} {
+      allow read: if signedIn() && (uid == me() || isAdmin());
+      allow create: if signedIn() && uid == me()
+        && onlyKeys(['nameId', 'name', 'phone', 'device', 'createdAt', 'lastSeen'])
+        && request.resource.data.nameId in people()
+        && people()[request.resource.data.nameId] == request.resource.data.name
+        && validPhone(request.resource.data.phone)
+        && request.resource.data.device is string && request.resource.data.device.size() <= 80
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.lastSeen == request.time;
+      // Ainda não aprovado: pode corrigir nome/telefone. Depois de aprovado: só atualiza "visto por último".
+      allow update: if signedIn() && uid == me()
+        && onlyKeys(['nameId', 'name', 'phone', 'device', 'createdAt', 'lastSeen'])
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.lastSeen == request.time
+        && request.resource.data.device is string && request.resource.data.device.size() <= 80
+        && (
+          (!exists(/databases/$(database)/documents/members/$(me()))
+            && request.resource.data.nameId in people()
+            && people()[request.resource.data.nameId] == request.resource.data.name
+            && validPhone(request.resource.data.phone))
+          || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeen', 'device'])
+        );
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Telefone vinculado a cada nome ----------
+    // Só admins leem. O primeiro aprovado fixa o número; só um dono troca.
+    match /names/{nameId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin() && nameId in people()
+        && onlyKeys(['phone', 'at']) && validPhone(request.resource.data.phone);
+      allow update, delete: if isOwner();
+    }
+
+    // ---------- Dispositivos liberados ----------
+    match /members/{uid} {
+      allow read: if signedIn() && (uid == me() || isAdmin());
+      // Só libera se o pedido existir e o telefone bater com o número vinculado ao nome
+      allow create: if isAdmin()
+        && onlyKeys(['nameId', 'name', 'approvedBy', 'at'])
+        && request.resource.data.approvedBy == me()
+        && request.resource.data.at == request.time
+        && request.resource.data.nameId == get(/databases/$(database)/documents/requests/$(uid)).data.nameId
+        && request.resource.data.name == people()[request.resource.data.nameId]
+        && getAfter(/databases/$(database)/documents/names/$(request.resource.data.nameId)).data.phone
+           == get(/databases/$(database)/documents/requests/$(uid)).data.phone;
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Enquetes ----------
+    match /polls/{pollId} {
+      function pollShape() {
+        return onlyKeys(['title', 'desc', 'options', 'optionIds', 'blocked', 'open', 'showResults', 'createdBy', 'createdAt'])
+          && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 120
+          && request.resource.data.desc is string && request.resource.data.desc.size() <= 400
+          && request.resource.data.options is list && request.resource.data.options.size() >= 2 && request.resource.data.options.size() <= 30
+          && request.resource.data.optionIds is list && request.resource.data.optionIds.size() == request.resource.data.options.size()
+          && request.resource.data.blocked is list
+          && request.resource.data.open is bool
+          && request.resource.data.showResults is bool;
+      }
+      allow read: if isMember() || isAdmin();
+      allow create: if isAdmin() && pollShape();
+      // Editar nome/descrição/visual dos cartões: as opções votáveis e quem não vota ficam travados
+      allow update: if isAdmin() && pollShape()
+        && request.resource.data.optionIds == resource.data.optionIds
+        && request.resource.data.blocked == resource.data.blocked
+        && request.resource.data.options.size() == resource.data.options.size()
+        && request.resource.data.createdBy == resource.data.createdBy
+        && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isAdmin();
+
+      // ---------- Votos: UM por pessoa (id do nome), definitivo ----------
+      // O id do voto é o nome, então a mesma pessoa com 2 celulares não vota 2 vezes.
+      match /votes/{nameId} {
+        function poll() { return get(/databases/$(database)/documents/polls/$(pollId)).data; }
+        allow read: if signedIn() && (isAdmin() || (isMember() && (member().nameId == nameId || poll().showResults == true)));
+        allow create: if isMember() && member().nameId == nameId
+          && onlyKeys(['option', 'name', 'uid', 'at'])
+          && request.resource.data.uid == me()
+          && poll().open == true
+          && request.resource.data.option in poll().optionIds
+          && request.resource.data.name == member().name
+          && !(member().nameId in poll().blocked)          // quem está na enquete não vota nela
+          && request.resource.data.at == request.time;
+        allow update: if false;
+        allow delete: if isAdmin();
+      }
+    }
+
+    // Qualquer outra coisa: bloqueado
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
