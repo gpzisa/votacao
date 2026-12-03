@@ -9,15 +9,12 @@ import {
   onSnapshot, query, orderBy, writeBatch, serverTimestamp, Timestamp
 } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 
-// ---------- Pessoas: ficam no banco (config/people), não no código público ----------
-let PEOPLE = [];   // [[id, nome], ...]
-let NAME = {};     // id -> nome
-function setPeople(map) {
-  NAME = { ...(map || {}) };
-  PEOPLE = Object.entries(NAME).sort((a, b) => a[1].localeCompare(b[1], 'pt-BR'));
-}
+// ---------- Pessoas (precisa bater com a lista em firestore.rules) ----------
+const NAMES = ['Vilela', 'Flávio', 'Brum', 'Claudio', 'Ednaldo', 'Felipe', 'Felipe twink', 'John', 'JV', 'Kaíki',
+  'Luís kayky', 'Mineiro', 'Natanael', 'Nicolas', 'Paulo', 'Pedro', 'Kalleb', 'Barroso', 'Vitor', 'Weslley', 'Gustavo'];
 const slug = (s) => String(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
-const PEOPLE_DOC = () => doc(db, 'config', 'people');
+const PEOPLE = NAMES.map(n => [slug(n), n]).sort((a, b) => a[1].localeCompare(b[1], 'pt-BR'));   // [[id, nome], ...]
+const NAME = Object.fromEntries(PEOPLE);                                                           // id -> nome
 const CLAIMS = () => collection(db, 'claims');
 const COLORS = ['#ff4f1f', '#3046ff', '#0f8a4a', '#a3359b', '#d97706', '#0e7490', '#be123c', '#4d7c0f'];
 
@@ -198,19 +195,7 @@ async function touchLastSeen() {
   try { await updateDoc(doc(db, 'requests', UID), { lastSeen: serverTimestamp(), device: deviceLabel() }); } catch { /* ok */ }
 }
 
-async function openLogin() {
-  show(h('div', { class: 'spin' }));
-  const pd = await getDoc(PEOPLE_DOC()).catch(() => null);
-  if (!pd?.exists() || !Object.keys(pd.data().people || {}).length) return noPeopleView();
-  setPeople(pd.data().people);
-  loginView();
-}
-function noPeopleView() {
-  $who.textContent = '';
-  show(h('div', { class: 'box center' },
-    h('h2', { text: 'Ainda não abriu' }),
-    h('p', { class: 'lead', style: 'margin:10px auto 0', text: 'A lista de participantes ainda não foi cadastrada. Volte daqui a pouco.' })));
-}
+function openLogin() { loginView(); }
 
 // Cada nome fica preso a UM aparelho: o primeiro que escolher fica com ele (claims/{nome}).
 function loginView() {
@@ -415,21 +400,21 @@ function noAccessView() {
 
 // ---------- Hub ----------
 function adminHub(me) {
-  const S = { requests: [], members: [], claims: {}, polls: [], admins: [], people: null, tour: null };
+  const S = { requests: [], members: [], claims: {}, polls: [], admins: [], tour: null };
   let tab = 'pedidos';
   const tabsEl = h('div', { class: 'tabs', role: 'tablist' });
   const body = h('div');
   show(h('h1', { text: 'Painel de admin' }),
-    h('p', { class: 'lead', text: me.owner ? 'Você é dono: libera aparelhos, cria votações e dá permissão de admin para outras pessoas.' : 'Você é admin: libera aparelhos, acompanha as entradas e cria votações.' }),
+    h('p', { class: 'lead', text: me.owner ? 'Você é dono: libera aparelhos, monta o torneio e dá permissão de admin para outras pessoas.' : 'Você é admin: libera aparelhos, acompanha as entradas e monta o torneio.' }),
     tabsEl, body);
 
-  const TABS = [['pedidos', 'Pedidos'], ['aparelhos', 'Aparelhos liberados'], ['enquetes', 'Votações'], ['torneio', 'Torneio'], ['participantes', 'Participantes'], ['competicao', 'Competição'], ...(me.owner ? [['admins', 'Admins']] : [])];
+  const TABS = [['pedidos', 'Pedidos'], ['aparelhos', 'Aparelhos liberados'], ['torneio', 'Torneio'], ['enquetes', 'Cards e duelos'], ['competicao', 'Competição'], ...(me.owner ? [['admins', 'Admins']] : [])];
   function render() {
     clearTabSubs(); tourPaint = null;
     const pending = S.requests.filter(r => !S.members.some(m => m.id === r.id));
     tabsEl.replaceChildren(...TABS.map(([k, l]) => h('button', { role: 'tab', 'aria-selected': String(tab === k), onclick: () => { tab = k; render(); } },
       l, k === 'pedidos' && pending.length ? h('span', { class: 'n', text: pending.length }) : null)));
-    const views = { pedidos: () => requestsTab(S, pending, me), aparelhos: () => membersTab(S, me), enquetes: () => pollsTab(S, me), competicao: () => siteTab(), torneio: () => tournamentTab(S, me), participantes: () => peopleTab(S, me), admins: () => adminsTab(S) };
+    const views = { pedidos: () => requestsTab(S, pending, me), aparelhos: () => membersTab(S, me), enquetes: () => pollsTab(S, me), competicao: () => siteTab(), torneio: () => tournamentTab(S, me), admins: () => adminsTab(S) };
     body.replaceChildren(views[tab]());
   }
   // Não re-renderiza enquanto o admin está editando algum formulário
@@ -440,7 +425,6 @@ function adminHub(me) {
   listen(CLAIMS(), s => { S.claims = Object.fromEntries(s.docs.map(d => [d.id, d.data()])); migrateClaims(S); safeRender(); });
   listen(query(collection(db, 'polls'), orderBy('createdAt', 'desc')), s => { S.polls = s.docs.map(d => ({ id: d.id, ...d.data() })); safeRender(); });
   listen(TOUR, s => { S.tour = s.exists() ? s.data() : null; safeRender(); });
-  listen(PEOPLE_DOC(), s => { S.people = s.exists() ? s.data().people : null; setPeople(S.people); safeRender(); });
   if (me.owner) listen(collection(db, 'admins'), s => { S.admins = s.docs.map(d => ({ id: d.id, ...d.data() })); safeRender(); });
   render();
 }
@@ -472,7 +456,6 @@ function releaseName(uid, nameId, S) {
 
 // ---------- Pedidos ----------
 function requestsTab(S, pending, me) {
-  if (!S.people) return h('div', { class: 'box empty', text: me.owner ? 'Primeiro passo: abra a aba Participantes e cadastre os nomes.' : 'O dono ainda não cadastrou os participantes.' });
   if (!pending.length) return h('div', { class: 'box empty', text: 'Nenhum pedido esperando. Quando alguém escolher o nome, aparece aqui.' });
   const box = h('div', { class: 'box' });
   for (const r of pending.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0))) {
@@ -528,61 +511,10 @@ function membersTab(S, me) {
 // ---------- Votações ----------
 function pollsTab(S, me) {
   const wrap = h('div');
-  wrap.append(newPollForm());
-  if (!S.polls.length) wrap.append(h('div', { class: 'box empty', style: 'margin-top:18px', text: 'Nenhuma votação criada ainda.' }));
+  wrap.append(h('p', { class: 'note', style: 'margin-top:0', text: 'Aqui ficam os cards e duelos do torneio: dá pra encerrar antes do prazo, mudar o prazo, mostrar o resultado pra galera e personalizar o visual de cada cartão. Para criar, use a aba Torneio.' }));
+  if (!S.polls.length) wrap.append(h('div', { class: 'box empty', style: 'margin-top:18px', text: 'Nenhum card criado ainda.' }));
   for (const p of S.polls) wrap.append(adminPollCard(p, S));
   return wrap;
-}
-
-function newPollForm() {
-  const title = h('input', { id: 'pt', maxlength: '120', placeholder: 'Ex.: Quem é o mais atrasado?' });
-  const desc = h('textarea', { id: 'pd', maxlength: '400', placeholder: 'Opcional' });
-  const opts = h('div');
-  const err = h('div', { class: 'err', role: 'alert' });
-  function addOpt(val = '') {
-    const sel = h('select', { 'aria-label': 'Opção' }, h('option', { value: '', text: 'Escolha uma pessoa ou "Outro"' }),
-      ...PEOPLE.map(([id, n]) => h('option', { value: id, text: n })), h('option', { value: '__other', text: 'Outro (texto livre)' }));
-    sel.value = val;
-    const free = h('input', { placeholder: 'Texto da opção', maxlength: '60', style: 'display:none;margin-top:6px' });
-    sel.addEventListener('change', () => { free.style.display = sel.value === '__other' ? '' : 'none'; });
-    const rm = h('button', { type: 'button', class: 'ghost sm', text: 'Remover', onclick: () => row.remove() });
-    const row = h('div', { class: 'optrow' }, h('div', {}, sel, free), rm);
-    row._get = () => sel.value === '__other' ? (free.value.trim() ? { label: free.value.trim(), person: null } : null)
-      : sel.value ? { label: NAME[sel.value], person: sel.value } : null;
-    opts.append(row);
-  }
-  addOpt(); addOpt();
-  const allBtn = h('button', { type: 'button', class: 'ghost sm', text: `Adicionar as ${PEOPLE.length} pessoas`, onclick: () => { opts.replaceChildren(); PEOPLE.forEach(([id]) => addOpt(id)); } });
-  const save = h('button', { type: 'submit', class: 'hot', text: 'Criar votação' });
-  const form = h('form', {
-    class: 'box',
-    oninput: () => { form.dataset.dirty = '1'; },
-    onsubmit: async (e) => {
-      e.preventDefault(); err.textContent = '';
-      const list = [...opts.children].map(r => r._get()).filter(Boolean);
-      const seen = new Set(); const clean = list.filter(o => { const k = o.person || o.label.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });
-      if (!title.value.trim()) return (err.textContent = 'Dê um título.');
-      if (clean.length < 2) return (err.textContent = 'Coloque pelo menos 2 opções.');
-      const options = clean.map((o, i) => ({ id: 'o' + i, label: o.label, person: o.person }));
-      save.disabled = true;
-      try {
-        await setDoc(doc(collection(db, 'polls')), {
-          title: title.value.trim(), desc: desc.value.trim(), options, optionIds: options.map(o => o.id),
-          blocked: options.map(o => o.person).filter(Boolean), open: true, showResults: false, createdBy: UID, createdAt: serverTimestamp()
-        });
-        delete form.dataset.dirty; title.value = ''; desc.value = ''; opts.replaceChildren(); addOpt(); addOpt();
-        err.textContent = ''; save.disabled = false; save.textContent = 'Criada! Criar outra';
-      } catch (x) { err.textContent = errMsg(x); save.disabled = false; }
-    }
-  },
-    h('h2', { text: 'Nova votação', style: 'margin-bottom:16px' }),
-    h('div', { class: 'field' }, h('label', { for: 'pt', text: 'Título' }), title),
-    h('div', { class: 'field' }, h('label', { for: 'pd', text: 'Descrição' }), desc),
-    h('label', { text: 'Opções (viram os cartões)' }), opts,
-    h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin:6px 0 18px' }, h('button', { type: 'button', class: 'ghost sm', text: '+ Opção', onclick: () => addOpt() }), allBtn),
-    h('p', { class: 'note', text: 'Quem for escolhido como opção não consegue votar nesta votação. Depois de criar, toque em "Editar nome e cartões" para mudar cor, ícone, foto e texto de cada cartão.' }),
-    save, err);
-  return form;
 }
 
 function adminPollCard(p, S) {
@@ -732,48 +664,6 @@ function pollEditor(p) {
   return form;
 }
 
-// ---------- Participantes ----------
-function peopleTab(S, me) {
-  const box = h('div');
-  if (!me.owner) {
-    box.append(h('div', { class: 'box' }, h('h2', { text: 'Participantes', style: 'margin-bottom:8px' }),
-      h('p', { class: 'note', style: 'margin-top:0', text: 'Só o dono edita esta lista.' }),
-      h('p', { text: PEOPLE.map(p => p[1]).join(', ') || 'Nenhum participante cadastrado ainda.' })));
-    return box;
-  }
-  const ta = h('textarea', { id: 'pp', rows: '12', style: 'min-height:240px', placeholder: 'Um nome por linha' });
-  ta.value = PEOPLE.map(p => p[1]).join('\n');
-  const err = h('div', { class: 'err', role: 'alert' });
-  const save = h('button', { type: 'submit', class: 'hot', text: 'Salvar participantes' });
-  const form = h('form', {
-    class: 'box', oninput: () => { form.dataset.dirty = '1'; },
-    onsubmit: async (e) => {
-      e.preventDefault(); err.textContent = '';
-      const byName = Object.fromEntries(PEOPLE.map(([id, n]) => [n, id]));   // mantém o id de quem já existia
-      const map = {};
-      for (const line of ta.value.split('\n')) {
-        const n = cleanText(line, 30); if (!n) continue;
-        const id = byName[n] || slug(n);
-        if (!id) return (err.textContent = `"${n}" precisa ter pelo menos uma letra ou número.`);
-        if (map[id]) return (err.textContent = `"${n}" e "${map[id]}" ficam iguais. Diferencie um deles (ex.: "${n} 2").`);
-        map[id] = n;
-      }
-      const n = Object.keys(map).length;
-      if (n < 2) return (err.textContent = 'Coloque pelo menos 2 participantes.');
-      if (n > 60) return (err.textContent = 'No máximo 60 participantes.');
-      save.disabled = true;
-      try { await setDoc(PEOPLE_DOC(), { people: map, at: serverTimestamp() }); delete form.dataset.dirty; save.textContent = 'Salvo!'; hubRender(); }
-      catch (x) { err.textContent = errMsg(x); save.disabled = false; }
-    }
-  },
-    h('h2', { text: 'Participantes', style: 'margin-bottom:8px' }),
-    h('p', { class: 'note', style: 'margin-top:0', text: 'Um nome por linha. É essa lista que aparece para escolher na hora de entrar e para montar as votações. Evite renomear quem já foi liberado: para o sistema vira outra pessoa.' }),
-    h('div', { class: 'field' }, h('label', { for: 'pp', text: `Nomes (${PEOPLE.length})` }), ta),
-    save, err);
-  box.append(form);
-  return box;
-}
-
 // ---------- Nome da competição ----------
 function siteTab() {
   const name = h('input', { id: 'sn', maxlength: '60', value: SITE.name });
@@ -819,21 +709,10 @@ function watchVotes(pollId) {
 }
 function clearVoteSubs() { for (const u of voteSubs.values()) u(); voteSubs.clear(); VOTES.clear(); }
 
-// "Nome: frase" ou "Nome - frase", uma por linha
-function parsePhrases(text) {
-  const items = [], errors = [];
-  text.split('\n').forEach((raw, i) => {
-    const line = raw.trim(); if (!line) return;
-    const m = line.match(/^(.{1,40}?)\s*[:\-–—]\s*(.+)$/);
-    if (!m) { errors.push(`Linha ${i + 1}: use "Nome: frase".`); return; }
-    const who = cleanText(m[1], 40), phrase = cleanText(m[2].replace(/^["“”']+|["“”']+$/g, ''), 200);
-    if (!phrase) { errors.push(`Linha ${i + 1}: falta a frase.`); return; }
-    const id = slug(who);
-    const by = NAME[id] ? id : null;
-    items.push({ text: phrase, by, byName: by ? NAME[id] : who, key: by || 'x-' + id });
-  });
-  return { items, errors };
-}
+// Rascunho das frases do próximo torneio (fica salvo neste aparelho até criar os cards)
+const DRAFT_KEY = 'vg-frases';
+function loadDraft() { try { const v = JSON.parse(localStorage.getItem(DRAFT_KEY) || '[]'); return Array.isArray(v) ? v.filter(x => x && typeof x.text === 'string' && NAME[x.by]) : []; } catch { return []; } }
+function saveDraft(list) { try { localStorage.setItem(DRAFT_KEY, JSON.stringify(list)); } catch { /* ok */ } }
 
 // Divide em cards de 4 a 5 frases, sem a mesma pessoa duas vezes no mesmo card
 function groupPhrases(items) {
@@ -968,32 +847,54 @@ function tournamentTab(S, me) {
 const body_has_dirty = () => !!document.querySelector('#app form[data-dirty]');
 
 function tourSetupForm() {
-  const ta = h('textarea', { id: 'tf', rows: '12', style: 'min-height:240px', placeholder: 'Fulano: frase que ele disse\nCiclano: outra frase\n...' });
+  let list = loadDraft();
+  const phrase = h('textarea', { id: 'tf', rows: '2', maxlength: '200', placeholder: 'Escreva a frase…' });
+  const who = h('select', { id: 'tw', 'aria-label': 'Quem disse' }, h('option', { value: '', text: 'Quem disse?' }), ...PEOPLE.map(([id, n]) => h('option', { value: id, text: n })));
+  const add = h('button', { type: 'button', class: 'main', text: 'Adicionar frase' });
+  const listBox = h('div');
   const dl = deadlineInput('td', Date.now() + 24 * 3600e3);
   const err = h('div', { class: 'err', role: 'alert' });
   const preview = h('div');
   let groups = null;
   const shuffleBtn = h('button', { type: 'button', class: 'main', text: 'Embaralhar' });
   const create = h('button', { type: 'submit', class: 'hot', text: 'Criar cards e abrir votação', style: 'display:none' });
+  const mark = () => { if (list.length || phrase.value) form.dataset.dirty = '1'; else delete form.dataset.dirty; };
+  const resetShuffle = () => { groups = null; create.style.display = 'none'; preview.replaceChildren(); shuffleBtn.textContent = 'Embaralhar'; };
+  function paintList() {
+    const count = {}; for (const x of list) count[x.by] = (count[x.by] || 0) + 1;
+    listBox.replaceChildren(
+      h('div', { class: 'mini', text: list.length ? `${list.length} frase${list.length > 1 ? 's' : ''} adicionada${list.length > 1 ? 's' : ''}` : 'Nenhuma frase ainda' }),
+      ...list.map((x, i) => {
+        const rm = h('button', { type: 'button', class: 'ghost sm', text: 'Tirar', onclick: () => { list.splice(i, 1); saveDraft(list); resetShuffle(); paintList(); mark(); } });
+        return h('div', { class: 'duel', style: 'display:flex;gap:10px;align-items:center;justify-content:space-between' },
+          h('span', {}, h('span', { text: `“${x.text}”` }), h('span', { class: 'note', text: ` — ${NAME[x.by]}${count[x.by] > 1 ? ` (${count[x.by]} frases)` : ''}` })), rm);
+      }));
+  }
+  add.onclick = () => {
+    err.textContent = '';
+    const text = cleanText(phrase.value.replace(/^["“”']+|["“”']+$/g, ''), 200);
+    if (!text) return (err.textContent = 'Escreva a frase.');
+    if (!who.value) return (err.textContent = 'Escolha quem disse a frase.');
+    list.push({ text, by: who.value }); saveDraft(list);
+    phrase.value = ''; who.value = ''; resetShuffle(); paintList(); mark(); phrase.focus();
+  };
   function doShuffle() {
-    err.textContent = ''; form.dataset.dirty = '1';
-    const { items, errors } = parsePhrases(ta.value);
-    if (errors.length) { err.textContent = errors.slice(0, 3).join(' '); return; }
-    if (items.length < 4) { err.textContent = 'Coloque pelo menos 4 frases.'; return; }
+    err.textContent = '';
+    if (list.length < 4) { err.textContent = 'Adicione pelo menos 4 frases.'; return; }
+    const items = list.map(x => ({ text: x.text, by: x.by, byName: NAME[x.by], key: x.by }));
     const r = groupPhrases(items);
-    if (r.error) { err.textContent = r.error; groups = null; preview.replaceChildren(); create.style.display = 'none'; return; }
+    if (r.error) { err.textContent = r.error; resetShuffle(); return; }
     groups = r.groups;
-    const outsiders = [...new Set(items.filter(i => !i.by).map(i => i.byName))];
     preview.replaceChildren(
       h('p', { class: 'note', text: `${items.length} frases em ${groups.length} card${groups.length > 1 ? 's' : ''}. As 2 mais votadas de cada card vão pro mata-mata (${groups.length * 2} frases).` }),
-      outsiders.length ? h('div', { class: 'banner', text: `Não estão na lista de participantes: ${outsiders.join(', ')}. As frases entram, mas essas pessoas não ficam impedidas de votar (não têm acesso mesmo).` }) : '',
       ...groups.map((g, i) => h('div', { class: 'prev' }, h('div', { class: 'mini', text: `Card ${i + 1}` }), ...g.map(e => h('div', { class: 'duel' }, h('span', { text: `“${e.text}”` }), h('span', { class: 'note', text: ` — ${e.byName}` }))))));
     shuffleBtn.textContent = 'Embaralhar de novo';
     create.style.display = '';
+    form.dataset.dirty = '1';
   }
   shuffleBtn.onclick = doShuffle;
   const form = h('form', {
-    class: 'box', oninput: (e) => { form.dataset.dirty = '1'; if (e.target === ta) { groups = null; create.style.display = 'none'; preview.replaceChildren(); shuffleBtn.textContent = 'Embaralhar'; } },
+    class: 'box', oninput: mark,
     onsubmit: async (e) => {
       e.preventDefault(); err.textContent = '';
       if (!groups) return (err.textContent = 'Embaralhe antes de criar.');
@@ -1007,15 +908,21 @@ function tourSetupForm() {
         });
         b.set(TOUR, { status: 'cards', cards: ids, picks: {}, rounds: [], champion: null, createdBy: UID, createdAt: serverTimestamp() });
         await b.commit();
+        list = []; saveDraft(list);
         delete form.dataset.dirty; hubRender();
       } catch (x) { err.textContent = errMsg(x); create.disabled = false; }
     }
   },
     h('h2', { text: 'Novo torneio de frases', style: 'margin-bottom:8px' }),
-    h('p', { class: 'note', style: 'margin-top:0', text: 'Uma frase por linha, no formato "Nome: frase". O sistema embaralha em cards de 4 ou 5 frases, sem repetir a mesma pessoa no mesmo card. Quem disse uma frase do card não vota nele.' }),
-    h('div', { class: 'field' }, h('label', { for: 'tf', text: 'Frases' }), ta),
+    h('p', { class: 'note', style: 'margin-top:0', text: 'Escreva cada frase e escolha quem disse. Depois toque em Embaralhar: o sistema monta cards de 4 ou 5 frases, sem repetir a mesma pessoa no mesmo card. Quem disse uma frase do card não vota nele.' }),
+    h('div', { class: 'field' }, h('label', { for: 'tf', text: 'Frase' }), phrase),
+    h('div', { class: 'field' }, h('label', { for: 'tw', text: 'Quem disse' }), who),
+    h('div', { style: 'margin-bottom:18px' }, add),
+    h('div', { style: 'margin-bottom:18px' }, listBox),
     h('div', { class: 'field' }, h('label', { for: 'td', text: 'Votação dos cards termina em' }), dl),
     h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px' }, shuffleBtn, create), err, preview);
+  paintList();
+  if (list.length) form.dataset.dirty = '1';
   return form;
 }
 
