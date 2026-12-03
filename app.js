@@ -998,8 +998,88 @@ function tourSetupForm() {
   return form;
 }
 
+// ---------- Editar / adicionar cards com o torneio rolando ----------
+const openCardEdit = new Set();   // ids de cards com o editor aberto ('__new' = card novo)
+function cardEditForm({ title, entries, closesMs, saveText, onSave, onCancel }) {
+  const rows = entries.map(e => ({ ...e }));
+  const list = h('div');
+  const dl = deadlineInput('', closesMs);
+  const err = h('div', { class: 'err', role: 'alert' });
+  const save = h('button', { type: 'submit', class: 'hot', text: saveText });
+  const form = h('form', {
+    class: 'editbox', oninput: () => { form.dataset.dirty = '1'; },
+    onsubmit: async (e) => {
+      e.preventDefault(); err.textContent = '';
+      const clean = rows.map(r => ({ ...r, text: cleanText(r.text, 200) })).filter(r => r.text || r.by);
+      if (clean.some(r => !r.text)) return (err.textContent = 'Tem frase sem texto. Escreva ou tire.');
+      if (clean.some(r => !r.by)) return (err.textContent = 'Tem frase sem autor. Escolha quem disse.');
+      if (clean.length < 2) return (err.textContent = 'O card precisa de pelo menos 2 frases.');
+      if (clean.length > 30) return (err.textContent = 'No máximo 30 frases por card.');
+      const seen = new Set();
+      for (const r of clean) { if (seen.has(r.by)) return (err.textContent = `${NAME[r.by]} aparece duas vezes neste card. Cada pessoa só pode ter uma frase por card.`); seen.add(r.by); }
+      const closesAt = readDeadline(dl, err); if (!closesAt) return;
+      save.disabled = true;
+      try { await onSave(clean, closesAt); delete form.dataset.dirty; }
+      catch (x) { err.textContent = errMsg(x); save.disabled = false; }
+    }
+  });
+  function paint() {
+    list.replaceChildren(...rows.map((r, i) => {
+      const ta = h('textarea', { rows: '2', maxlength: '200', placeholder: 'Frase', 'aria-label': `Frase ${i + 1}` }); ta.value = r.text || '';
+      ta.addEventListener('input', () => { r.text = ta.value; });
+      const sel = h('select', { 'aria-label': `Quem disse a frase ${i + 1}` }, h('option', { value: '', text: 'Quem disse?' }), ...PEOPLE.map(([id, n]) => h('option', { value: id, text: n, selected: id === r.by })));
+      sel.addEventListener('change', () => { r.by = sel.value; form.dataset.dirty = '1'; });
+      const rm = h('button', { type: 'button', class: 'ghost sm', text: 'Tirar', onclick: () => { rows.splice(i, 1); form.dataset.dirty = '1'; paint(); } });
+      return h('div', { class: 'cardedit', style: 'grid-template-columns:minmax(0,1fr)' },
+        h('div', {}, h('div', { class: 'mini', text: r.votes ? `Frase ${i + 1} · ${r.votes} voto${r.votes > 1 ? 's' : ''} (tirar apaga esses votos)` : `Frase ${i + 1}` }), ta,
+          h('div', { style: 'display:flex;gap:8px;margin-top:8px;align-items:center' }, h('div', { style: 'flex:1' }, sel), rm)));
+    }));
+  }
+  const addRow = h('button', { type: 'button', class: 'ghost', text: '+ Frase', onclick: () => { rows.push({ text: '', by: '' }); form.dataset.dirty = '1'; paint(); } });
+  form.append(
+    h('h3', { text: title, style: 'margin:10px 0 6px' }),
+    h('p', { class: 'note', style: 'margin-top:0', text: 'Quem votou numa frase que for tirada pode votar de novo. Quem virar autor de uma frase do card perde o voto que deu nele.' }),
+    list, h('div', { style: 'margin:10px 0 16px' }, addRow),
+    h('div', { class: 'field' }, h('label', { text: 'Votação deste card termina em' }), dl),
+    h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, save, h('button', { type: 'button', class: 'ghost', text: 'Cancelar', onclick: () => { delete form.dataset.dirty; onCancel(); } })), err);
+  paint();
+  return form;
+}
+// Salva um card editado: mantém os ids das frases que ficaram e limpa votos que deixaram de valer
+async function saveCardEdit(p, rows, closesAt, t) {
+  let next = Math.max(-1, ...p.options.map(o => +String(o.id).replace(/\D/g, '') || 0)) + 1;
+  const options = rows.map(r => {
+    const old = r.id ? p.options.find(o => o.id === r.id) : null;
+    const o = { ...(old || {}), id: old ? old.id : 'o' + next++, label: r.text, person: null, by: r.by, byName: NAME[r.by] };
+    return o;
+  });
+  const optionIds = options.map(o => o.id), blocked = blockedOf(options.map(o => ({ by: o.by })));
+  const b = writeBatch(db);
+  b.update(doc(db, 'polls', p.id), { options, optionIds, blocked, closesAt, open: true });
+  for (const v of VOTES.get(p.id) || []) if (!optionIds.includes(v.option) || blocked.includes(v.id)) b.delete(doc(db, 'polls', p.id, 'votes', v.id));
+  if (t.picks?.[p.id]?.length) b.update(TOUR, { [`picks.${p.id}`]: [] });
+  await b.commit();
+}
+// Prazo de vários cards/duelos de uma vez
+function bulkDeadlineForm(label, polls) {
+  const dl = deadlineInput('', Math.max(Date.now() + 3600e3, ...polls.map(p => tsMs(p.closesAt) || 0)));
+  const err = h('span', { class: 'err', style: 'margin:0' });
+  const go = h('button', { type: 'button', class: 'main sm', text: 'Mudar prazo' });
+  const form = h('form', { class: 'box', style: 'margin-bottom:14px', oninput: () => { form.dataset.dirty = '1'; }, onsubmit: (e) => e.preventDefault() },
+    h('div', { class: 'mini', style: 'margin-top:0', text: label }),
+    h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;align-items:center' }, h('div', { style: 'flex:0 1 240px' }, dl), go, err));
+  go.onclick = async () => {
+    err.textContent = ''; const ts = readDeadline(dl, err); if (!ts) return;
+    go.disabled = true;
+    try { const b = writeBatch(db); for (const p of polls) b.update(doc(db, 'polls', p.id), { closesAt: ts, open: true }); await b.commit(); delete form.dataset.dirty; go.textContent = 'Prazo mudado!'; hubRender(); }
+    catch (x) { err.textContent = errMsg(x); go.disabled = false; }
+  };
+  return form;
+}
+
 function cardsStage(t, cards, S) {
   const box = h('div');
+  if (cards.length) box.append(bulkDeadlineForm('Prazo de todos os cards (também reabre os que já acabaram)', cards));
   let allDone = true;
   const qualified = [];
   for (const p of cards) {
@@ -1033,7 +1113,37 @@ function cardsStage(t, cards, S) {
       undo.onclick = act(undo, () => updateDoc(TOUR, { [`picks.${p.id}`]: [] }));
       sec.append(undo);
     }
+    if (openCardEdit.has(p.id)) {
+      const votesBy = {}; for (const v of VOTES.get(p.id) || []) votesBy[v.option] = (votesBy[v.option] || 0) + 1;
+      sec.append(cardEditForm({
+        title: `Editar ${p.title}`, saveText: 'Salvar card',
+        entries: p.options.map(o => ({ id: o.id, text: o.label, by: NAME[o.by] ? o.by : '', votes: votesBy[o.id] || 0 })),
+        closesMs: Math.max(tsMs(p.closesAt) || 0, Date.now() + 3600e3),
+        onSave: async (rows, closesAt) => { await saveCardEdit(p, rows, closesAt, t); openCardEdit.delete(p.id); hubRender(); },
+        onCancel: () => { openCardEdit.delete(p.id); hubRender(); }
+      }));
+    } else {
+      sec.append(h('button', { type: 'button', class: 'ghost sm', text: 'Editar card', style: 'margin-top:10px', onclick: () => { openCardEdit.add(p.id); tourPaint?.(); } }));
+    }
     box.append(sec);
+  }
+  if (openCardEdit.has('__new')) {
+    const n = cards.length + 1;
+    box.append(h('section', { class: 'box', style: 'margin-bottom:14px' }, cardEditForm({
+      title: `Novo card (Card ${n})`, saveText: 'Criar card',
+      entries: [0, 1, 2, 3].map(() => ({ text: '', by: '' })),
+      closesMs: Math.max(Date.now() + 24 * 3600e3, ...cards.map(p => tsMs(p.closesAt) || 0)),
+      onSave: async (rows, closesAt) => {
+        const ref = doc(collection(db, 'polls')), b = writeBatch(db);
+        const seq = Math.max(0, ...cards.map(p => p.seq || 0)) + 1;
+        b.set(ref, phrasePoll(`Card ${seq}`, 'Qual dessas frases é a melhor?', rows.map(r => ({ text: r.text, by: r.by, byName: NAME[r.by] })), closesAt, seq, 'card'));
+        b.update(TOUR, { cards: [...(t.cards || []), ref.id] });
+        await b.commit(); openCardEdit.delete('__new'); hubRender();
+      },
+      onCancel: () => { openCardEdit.delete('__new'); hubRender(); }
+    })));
+  } else {
+    box.append(h('div', { style: 'margin-bottom:14px' }, h('button', { type: 'button', class: 'main', text: '+ Adicionar card', onclick: () => { openCardEdit.add('__new'); tourPaint?.(); } })));
   }
   const dl = deadlineInput('kd', Date.now() + 24 * 3600e3);
   const err = h('div', { class: 'err', role: 'alert' });
@@ -1068,6 +1178,8 @@ function knockoutStage(t, S) {
   const box = h('div');
   if (t.champion) { box.append(bracketView(t, true)); return box; }
   const r = t.rounds[t.rounds.length - 1];
+  const roundPolls = r.matches.map(m => S.polls.find(x => x.id === m.poll)).filter(Boolean);
+  if (roundPolls.length) box.append(bulkDeadlineForm(`Prazo de todos os duelos da ${r.name.toLowerCase()} (também reabre os que já acabaram)`, roundPolls));
   let ready = true;
   const sec = h('section', { class: 'box', style: 'margin-bottom:14px' }, h('h3', { text: r.name, style: 'margin-bottom:8px' }));
   r.matches.forEach((m, i) => {
