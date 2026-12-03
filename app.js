@@ -6,7 +6,7 @@ import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/fireba
 import { getAuth, signInAnonymously, onAuthStateChanged, connectAuthEmulator } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
 import {
   getFirestore, connectFirestoreEmulator, doc, getDoc, setDoc, updateDoc, deleteDoc, collection,
-  onSnapshot, query, orderBy, writeBatch, serverTimestamp
+  onSnapshot, query, orderBy, writeBatch, serverTimestamp, Timestamp
 } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 
 // ---------- Pessoas: ficam no banco (invites/{código}), não no código público ----------
@@ -66,15 +66,45 @@ const okColor = (c) => typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c);
 const okImg = (s) => typeof s === 'string' && s.length < 150000 && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(s);
 const cleanText = (s, max) => String(s || '').replace(/[\u0000-\u001f]/g, '').trim().slice(0, max);
 function cardFace(o) {
-  const color = okColor(o.color) ? o.color : colorFor(o.label);
-  const icon = cleanText(o.icon, 8);
+  const base = o.byName || o.label;
+  const color = okColor(o.color) ? o.color : colorFor(base);
+  const icon = cleanText(o.icon, 8) || (o.byName ? initials(o.byName) : '');
   const ini = h('span', { class: 'ini' + ([...icon].length > 2 ? ' long' : ''), style: `background:${color}` });
   if (okImg(o.img)) ini.append(h('img', { src: o.img, alt: '' }));
   else ini.textContent = icon || initials(o.label);
-  const lbl = h('span', { class: 'lbl' }, h('span', { text: o.label }), o.sub ? h('span', { class: 'sub', text: o.sub }) : null);
+  const lbl = h('span', { class: 'lbl' }, h('span', { class: o.byName ? 'q' : null, text: o.label }),
+    o.byName ? h('span', { class: 'sub', text: `— ${o.byName}` }) : null,
+    o.sub ? h('span', { class: 'sub', text: o.sub }) : null);
   return { color, kids: [ini, lbl] };
 }
-function cardClass(o) { return okColor(o.color) ? ' tint' : ''; }
+function cardClass(o) { return (okColor(o.color) ? ' tint' : '') + (o.byName ? ' quote' : ''); }
+
+// ---------- Prazo das votações ----------
+const tsMs = (t) => t?.toMillis ? t.toMillis() : (typeof t?.seconds === 'number' ? t.seconds * 1000 : null);
+const timeUp = (p) => { const ms = tsMs(p.closesAt); return ms != null && ms <= Date.now(); };
+const isEnded = (p) => !p.open || timeUp(p);
+function leftText(p) {
+  const ms = tsMs(p.closesAt); if (ms == null) return '';
+  const d = ms - Date.now();
+  if (d <= 0) return 'Tempo esgotado';
+  const m = Math.ceil(d / 60000);
+  if (m < 60) return `Termina em ${m} min`;
+  const hh = Math.floor(m / 60), mm = m % 60;
+  if (hh < 48) return `Termina em ${hh}h${mm ? String(mm).padStart(2, '0') : ''}`;
+  return `Termina ${new Date(ms).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}`;
+}
+const toLocalInput = (ms) => { const d = new Date(ms); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); };
+const fromLocalInput = (v) => (v ? new Date(v).getTime() : NaN);   // "AAAA-MM-DDTHH:MM" = horário local
+function deadlineInput(id, ms) {
+  return h('input', { id, type: 'datetime-local', value: toLocalInput(ms) });
+}
+function readDeadline(inp, err) {
+  const ms = fromLocalInput(inp.value);
+  if (!Number.isFinite(ms)) { err.textContent = 'Escolha a data e a hora em que a votação termina.'; return null; }
+  if (ms < Date.now() + 5 * 60000) { err.textContent = 'O prazo precisa ser pelo menos 5 minutos no futuro.'; return null; }
+  return Timestamp.fromMillis(ms);
+}
+const shuffle = (a) => { a = [...a]; for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
 // Reduz a foto para 192x192 (JPEG) no próprio navegador, pra caber no banco
 function toThumb(file) {
   return new Promise((res, rej) => {
@@ -132,7 +162,7 @@ function watchSite() {
   }, () => { SITE.name = DEFAULT_NAME; applySite(); });
 }
 const subs = new Set();          // listeners ativos da tela atual
-function clearSubs() { for (const u of subs) u(); subs.clear(); clearTabSubs(); }
+function clearSubs() { for (const u of subs) u(); subs.clear(); clearTabSubs(); clearVoteSubs(); tourPaint = null; }
 const tabSubs = new Set();      // listeners da aba atual do painel (renovados a cada render)
 function clearTabSubs() { for (const u of tabSubs) u(); tabSubs.clear(); }
 function listen(ref, next) { const u = onSnapshot(ref, next, (e) => console.warn('listener', e.code)); subs.add(u); return u; }
@@ -239,16 +269,21 @@ function waitingView(r) {
 
 // ---------- Lista de enquetes ----------
 let pollSubs = new Map();
+const byOrder = (a, b) => ((tsMs(b.data().createdAt) || 9e15) - (tsMs(a.data().createdAt) || 9e15)) || ((a.data().seq || 0) - (b.data().seq || 0));
 function pollsView(m) {
   for (const u of pollSubs.values()) u(); pollSubs = new Map();
   const list = h('div', {}, h('div', { class: 'spin' }));
-  show(h('h1', { text: 'Votações' }), h('p', { class: 'lead', text: `Toque no cartão para escolher e confirme. O voto é único e não pode ser mudado.` }), list);
+  const bracket = h('div');
+  show(h('h1', { text: 'Votações' }), h('p', { class: 'lead', text: `Toque no cartão para escolher e confirme. O voto é único e não pode ser mudado.` }), bracket, list);
   const cards = new Map();
+  const tick = setInterval(() => { for (const c of cards.values()) c.tick(); }, 30000);
+  subs.add(() => clearInterval(tick));
+  listen(doc(db, 'tournament', 'main'), (s) => bracket.replaceChildren(s.exists() ? bracketView(s.data(), false) : ''));
   listen(query(collection(db, 'polls'), orderBy('createdAt', 'desc')), (snap) => {
     const ids = new Set(snap.docs.map(d => d.id));
     for (const [id, u] of pollSubs) if (!ids.has(id)) { u(); pollSubs.delete(id); cards.delete(id); }
     if (snap.empty) { list.replaceChildren(h('div', { class: 'empty', text: 'Nenhuma votação aberta ainda. Fica de olho!' })); return; }
-    list.replaceChildren(...snap.docs.map(d => {
+    list.replaceChildren(...[...snap.docs].sort(byOrder).map(d => {
       let c = cards.get(d.id);
       if (!c) { c = pollCard(d.id, m); cards.set(d.id, c); }
       c.update(d.data());
@@ -272,10 +307,11 @@ function pollCard(id, m) {
   function render() {
     if (!poll) return;
     const inPoll = poll.blocked.includes(m.nameId);
-    const canVote = poll.open && !inPoll && myVote === null;
+    const ended = isEnded(poll);
+    const canVote = !ended && !inPoll && myVote === null;
     const total = votes?.length || 0;
     const count = (oid) => votes ? votes.filter(v => v.option === oid).length : 0;
-    const status = !poll.open ? h('span', { class: 'pill', text: 'Encerrada' })
+    const status = ended ? h('span', { class: 'pill', text: 'Encerrada' })
       : myVote ? h('span', { class: 'pill ok', text: 'Você já votou' })
       : inPoll ? h('span', { class: 'pill warn', text: 'Você está nesta' })
       : h('span', { class: 'pill blue', text: 'Aberta' });
@@ -293,15 +329,15 @@ function pollCard(id, m) {
       return b;
     });
     const kids = [
-      h('div', { class: 'poll-head' }, h('h2', { text: poll.title }), status),
+      h('div', { class: 'poll-head' }, h('h2', { text: poll.title }), h('div', { style: 'display:flex;gap:6px;flex-wrap:wrap' }, status, poll.closesAt && !ended ? h('span', { class: 'pill warn', text: leftText(poll) }) : null)),
       poll.desc ? h('p', { class: 'note', style: 'margin:4px 0 0', text: poll.desc }) : null,
-      inPoll ? h('div', { class: 'banner', text: 'Você é uma das opções desta votação, então não pode votar nela. É pra ficar justo!' }) : null,
-      myVote ? h('div', { class: 'banner ok', text: `Voto registrado em ${poll.options.find(o => o.id === myVote.option)?.label || '—'}.` }) : null,
-      h('div', { class: 'opts' }, opts),
+      inPoll ? h('div', { class: 'banner', text: poll.kind ? 'Uma das frases aqui é sua, então você não vota neste. É pra ficar justo!' : 'Você é uma das opções desta votação, então não pode votar nela. É pra ficar justo!' }) : null,
+      myVote ? h('div', { class: 'banner ok', text: `Voto registrado em ${short(poll.options.find(o => o.id === myVote.option)?.label || '—')}.` }) : null,
+      h('div', { class: 'opts' + (poll.kind ? ' quotes' : '') }, opts),
     ];
     if (canVote && picked) {
       const label = poll.options.find(o => o.id === picked)?.label;
-      kids.push(h('div', { class: 'confirm' }, h('span', { text: `Votar em ${label}?` }),
+      kids.push(h('div', { class: 'confirm' }, h('span', { text: `Votar em ${short(label)}?` }),
         h('button', { disabled: busy, text: busy ? 'Enviando…' : 'Confirmar voto', onclick: confirmVote })));
     }
     el.replaceChildren(...kids.filter(Boolean));
@@ -312,8 +348,9 @@ function pollCard(id, m) {
     catch (e) { alertBox(el, errMsg(e) + ' (talvez a votação tenha sido encerrada)'); }
     busy = false; render();
   }
-  return { el, update(p) { poll = p; syncVotes(); render(); } };
+  return { el, update(p) { poll = p; syncVotes(); render(); }, tick() { if (poll?.closesAt) render(); } };
 }
+const short = (t, n = 60) => (t.length > n ? t.slice(0, n - 1) + '…' : t);
 function alertBox(parent, text) { parent.prepend(h('div', { class: 'banner', role: 'alert', text })); }
 
 // =====================================================================
@@ -365,7 +402,7 @@ function noAccessView() {
 
 // ---------- Hub ----------
 function adminHub(me) {
-  const S = { requests: [], members: [], names: {}, polls: [], admins: [], invite: null };
+  const S = { requests: [], members: [], names: {}, polls: [], admins: [], invite: null, tour: null };
   let tab = 'pedidos';
   const tabsEl = h('div', { class: 'tabs', role: 'tablist' });
   const body = h('div');
@@ -373,13 +410,13 @@ function adminHub(me) {
     h('p', { class: 'lead', text: me.owner ? 'Você é dono: libera aparelhos, cria votações e dá permissão de admin para outras pessoas.' : 'Você é admin: libera aparelhos, acompanha as entradas e cria votações.' }),
     tabsEl, body);
 
-  const TABS = [['pedidos', 'Pedidos'], ['aparelhos', 'Aparelhos liberados'], ['enquetes', 'Votações'], ['convite', 'Convite'], ['competicao', 'Competição'], ...(me.owner ? [['admins', 'Admins'], ['telefones', 'Telefones']] : [])];
+  const TABS = [['pedidos', 'Pedidos'], ['aparelhos', 'Aparelhos liberados'], ['enquetes', 'Votações'], ['torneio', 'Torneio'], ['convite', 'Convite'], ['competicao', 'Competição'], ...(me.owner ? [['admins', 'Admins'], ['telefones', 'Telefones']] : [])];
   function render() {
-    clearTabSubs();
+    clearTabSubs(); tourPaint = null;
     const pending = S.requests.filter(r => !S.members.some(m => m.id === r.id));
     tabsEl.replaceChildren(...TABS.map(([k, l]) => h('button', { role: 'tab', 'aria-selected': String(tab === k), onclick: () => { tab = k; render(); } },
       l, k === 'pedidos' && pending.length ? h('span', { class: 'n', text: pending.length }) : null)));
-    const views = { pedidos: () => requestsTab(S, pending, me), aparelhos: () => membersTab(S, me), enquetes: () => pollsTab(S, me), competicao: () => siteTab(), convite: () => inviteTab(S, me), admins: () => adminsTab(S), telefones: () => phonesTab(S) };
+    const views = { pedidos: () => requestsTab(S, pending, me), aparelhos: () => membersTab(S, me), enquetes: () => pollsTab(S, me), competicao: () => siteTab(), torneio: () => tournamentTab(S, me), convite: () => inviteTab(S, me), admins: () => adminsTab(S), telefones: () => phonesTab(S) };
     body.replaceChildren(views[tab]());
   }
   // Não re-renderiza enquanto o admin está editando algum formulário
@@ -389,6 +426,7 @@ function adminHub(me) {
   listen(collection(db, 'members'), s => { S.members = s.docs.map(d => ({ id: d.id, ...d.data() })); safeRender(); });
   listen(collection(db, 'names'), s => { S.names = Object.fromEntries(s.docs.map(d => [d.id, d.data()])); safeRender(); });
   listen(query(collection(db, 'polls'), orderBy('createdAt', 'desc')), s => { S.polls = s.docs.map(d => ({ id: d.id, ...d.data() })); safeRender(); });
+  listen(TOUR, s => { S.tour = s.exists() ? s.data() : null; safeRender(); });
   let peopleUnsub = null;
   listen(doc(db, 'config', 'invite'), s => {
     S.invite = s.exists() ? s.data() : null;
@@ -548,6 +586,15 @@ function adminPollCard(p, S) {
       notYet.length ? h('p', { class: 'note', text: 'Ainda não votaram: ' + notYet.join(', ') }) : h('p', { class: 'note', text: 'Todo mundo que podia já votou.' }));
   }, () => resBox.replaceChildren(h('p', { class: 'note', text: 'Não deu para carregar os votos.' })));
   tabSubs.add(u);
+  let dlRow = null;
+  if (p.closesAt) {
+    const inp = deadlineInput('dl-' + p.id, tsMs(p.closesAt));
+    const derr = h('span', { class: 'err', style: 'margin:0' });
+    const set = h('button', { type: 'button', class: 'ghost sm', text: 'Mudar prazo' });
+    set.onclick = async () => { derr.textContent = ''; const ts = readDeadline(inp, derr); if (!ts) return; set.disabled = true; try { await updateDoc(doc(db, 'polls', p.id), { closesAt: ts }); inp.closest('form')?.removeAttribute('data-dirty'); hubRender(); } catch (e) { derr.textContent = errMsg(e); set.disabled = false; } };
+    dlRow = h('form', { style: 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px', oninput: (e) => { e.currentTarget.dataset.dirty = '1'; }, onsubmit: (e) => e.preventDefault() },
+      h('span', { class: 'note', text: `${leftText(p)} ·` }), h('div', { style: 'flex:0 1 230px' }, inp), set, derr);
+  }
   const tOpen = h('button', { class: 'sm ' + (p.open ? 'ghost' : 'main'), text: p.open ? 'Encerrar' : 'Reabrir' });
   tOpen.onclick = act(tOpen, () => updateDoc(doc(db, 'polls', p.id), { open: !p.open }));
   const tRes = h('button', { class: 'ghost sm', text: p.showResults ? 'Esconder resultado' : 'Mostrar resultado pra galera' });
@@ -569,9 +616,9 @@ function adminPollCard(p, S) {
   };
   el.append(
     h('div', { class: 'poll-head' }, h('h3', { text: p.title }),
-      h('div', { style: 'display:flex;gap:6px;flex-wrap:wrap' }, h('span', { class: 'pill ' + (p.open ? 'blue' : ''), text: p.open ? 'Aberta' : 'Encerrada' }), p.showResults ? h('span', { class: 'pill ok', text: 'Resultado visível' }) : null)),
+      h('div', { style: 'display:flex;gap:6px;flex-wrap:wrap' }, h('span', { class: 'pill ' + (isEnded(p) ? '' : 'blue'), text: isEnded(p) ? 'Encerrada' : 'Aberta' }), p.showResults ? h('span', { class: 'pill ok', text: 'Resultado visível' }) : null)),
     p.blocked.length ? h('p', { class: 'note', style: 'margin:4px 0', text: 'Não votam (estão na votação): ' + p.blocked.map(id => NAME[id] || id).join(', ') }) : null,
-    resBox,
+    resBox, dlRow,
     h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin-top:12px' }, edit, tOpen, tRes, del),
     editSlot);
   return el;
@@ -589,7 +636,7 @@ function pollEditor(p) {
   function optionRow(o) {
     const prev = h('div', { class: 'opt' });
     const paint = () => { const f = cardFace(o); prev.className = 'opt' + cardClass(o); prev.style.setProperty('--c', f.color); prev.replaceChildren(...f.kids); };
-    const label = h('input', { maxlength: '60', value: o.label, 'aria-label': 'Texto do cartão' });
+    const label = h('input', { maxlength: o.byName ? '200' : '60', value: o.label, 'aria-label': 'Texto do cartão' });
     label.addEventListener('input', () => { o.label = label.value; paint(); });
     const sub = h('input', { maxlength: '40', value: o.sub || '', placeholder: 'Ex.: "o eterno atrasado"', 'aria-label': 'Subtítulo' });
     sub.addEventListener('input', () => { o.sub = sub.value; paint(); });
@@ -637,9 +684,10 @@ function pollEditor(p) {
       if (!t) return (err.textContent = 'A votação precisa de um nome.');
       const options = [];
       for (const o of draft) {
-        const label = cleanText(o.label, 60);
+        const label = cleanText(o.label, o.byName ? 200 : 60);
         if (!label) return (err.textContent = 'Todo cartão precisa de um texto.');
         const out = { id: o.id, label, person: o.person ?? null };
+        if (o.by !== undefined) out.by = o.by; if (o.byName) out.byName = o.byName;
         const sub = cleanText(o.sub, 40); if (sub) out.sub = sub;
         const icon = cleanText(o.icon, 8); if (icon) out.icon = icon;
         if (okColor(o.color)) out.color = o.color.toLowerCase();
@@ -765,6 +813,350 @@ function siteTab() {
     h('div', { class: 'mini', text: 'Prévia' }), preview,
     h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, save, reset), err);
   return form;
+}
+
+// =====================================================================
+//                    TORNEIO DE FRASES (cards + mata-mata)
+// =====================================================================
+const TOUR = doc(db, 'tournament', 'main');
+const VOTES = new Map();          // pollId -> [{id(nome), option}]
+const voteSubs = new Map();       // pollId -> unsubscribe
+let tourPaint = null;             // redesenha a aba Torneio quando chegam votos
+function watchVotes(pollId) {
+  if (voteSubs.has(pollId)) return;
+  const u = onSnapshot(collection(db, 'polls', pollId, 'votes'), (s) => {
+    VOTES.set(pollId, s.docs.map(d => ({ id: d.id, option: d.data().option })));
+    tourPaint?.();
+  }, () => {});
+  voteSubs.set(pollId, u);
+}
+function clearVoteSubs() { for (const u of voteSubs.values()) u(); voteSubs.clear(); VOTES.clear(); }
+
+// "Nome: frase" ou "Nome - frase", uma por linha
+function parsePhrases(text) {
+  const items = [], errors = [];
+  text.split('\n').forEach((raw, i) => {
+    const line = raw.trim(); if (!line) return;
+    const m = line.match(/^(.{1,40}?)\s*[:\-–—]\s*(.+)$/);
+    if (!m) { errors.push(`Linha ${i + 1}: use "Nome: frase".`); return; }
+    const who = cleanText(m[1], 40), phrase = cleanText(m[2].replace(/^["“”']+|["“”']+$/g, ''), 200);
+    if (!phrase) { errors.push(`Linha ${i + 1}: falta a frase.`); return; }
+    const id = slug(who);
+    const by = NAME[id] ? id : null;
+    items.push({ text: phrase, by, byName: by ? NAME[id] : who, key: by || 'x-' + id });
+  });
+  return { items, errors };
+}
+
+// Divide em cards de 4 a 5 frases, sem a mesma pessoa duas vezes no mesmo card
+function groupPhrases(items) {
+  const n = items.length;
+  const g = Math.max(1, Math.ceil(n / 5));
+  const sizes = Array.from({ length: g }, (_, i) => Math.floor(n / g) + (i < n % g ? 1 : 0));
+  const count = {}; for (const it of items) count[it.key] = (count[it.key] || 0) + 1;
+  const worst = Object.entries(count).find(([, c]) => c > g);
+  if (worst) {
+    const it = items.find(x => x.key === worst[0]);
+    return { error: `${it.byName} tem ${worst[1]} frases, mas só vão existir ${g} cards. Cada card só pode ter uma frase de cada pessoa: tire frases dessa pessoa ou coloque mais frases no total.` };
+  }
+  for (let attempt = 0; attempt < 800; attempt++) {
+    const groups = sizes.map(() => []);
+    // quem tem mais frases entra primeiro; empates em ordem aleatória
+    const order = shuffle(items).sort((a, b) => count[b.key] - count[a.key]);
+    let ok = true;
+    for (const it of order) {
+      const free = shuffle(groups.map((gr, i) => i)).filter(i => groups[i].length < sizes[i] && !groups[i].some(x => x.key === it.key))
+        .sort((a, b) => (groups[a].length / sizes[a]) - (groups[b].length / sizes[b]));
+      if (!free.length) { ok = false; break; }
+      groups[free[0]].push(it);
+    }
+    if (ok) return { groups: groups.map(shuffle) };
+  }
+  return { error: 'Não consegui separar sem repetir pessoa no mesmo card. Embaralhe de novo ou mude algumas frases.' };
+}
+
+const optFromEntry = (e, i) => ({ id: 'o' + i, label: e.text, person: null, by: e.by || null, byName: e.byName || '' });
+const blockedOf = (entries) => [...new Set(entries.map(e => e.by).filter(Boolean))];
+function phrasePoll(title, desc, entries, closesAt, seq, kind) {
+  const options = entries.map(optFromEntry);
+  return { title, desc, options, optionIds: options.map(o => o.id), blocked: blockedOf(entries), open: true, showResults: false,
+    kind, closesAt, seq, createdBy: UID, createdAt: serverTimestamp() };
+}
+const entryOf = (p, o) => ({ text: o.label, by: o.by || null, byName: o.byName || '', card: p.id });
+function tally(p) {
+  const vs = VOTES.get(p.id) || [];
+  return p.options.map((o, i) => ({ o, i, n: vs.filter(v => v.option === o.id).length })).sort((a, b) => b.n - a.n || a.i - b.i);
+}
+// Quem passa de um card: as 2 mais votadas; empate na vaga = admin escolhe
+function cardResult(p, picks) {
+  const t = tally(p);
+  if (t.length <= 2) return { winners: t, tied: [], need: 0 };
+  const thr = t[1].n;
+  const above = t.filter(x => x.n > thr), at = t.filter(x => x.n === thr);
+  const need = 2 - above.length;
+  if (at.length === need) return { winners: [...above, ...at], tied: [], need: 0 };
+  const chosen = (picks?.[p.id] || []).map(id => at.find(x => x.o.id === id)).filter(Boolean);
+  if (chosen.length === need) return { winners: [...above, ...chosen], tied: at, need: 0, picked: true };
+  return { winners: above, tied: at, need };
+}
+const roundName = (matches) => ({ 1: 'Final', 2: 'Semifinal', 4: 'Quartas de final', 8: 'Oitavas de final' }[matches] || `Fase de ${matches * 2}`);
+
+// Chave da 1ª fase: completa até potência de 2 com "passa direto" (sorteado)
+function firstRound(entries) {
+  const n = entries.length; let P = 1; while (P < n) P *= 2;
+  const byes = P - n;
+  const bad = (a, b, strict) => b && (a.card === b.card || (strict && a.by && a.by === b.by));
+  for (const strict of [true, false]) {
+    for (let k = 0; k < 3000; k++) {
+      const s = shuffle(entries), matches = [];
+      for (let i = 0; i < byes; i++) matches.push({ a: s[i], b: null });
+      const rest = s.slice(byes);
+      let ok = true;
+      for (let i = 0; i < rest.length; i += 2) { if (bad(rest[i], rest[i + 1], strict)) { ok = false; break; } matches.push({ a: rest[i], b: rest[i + 1] }); }
+      if (ok) return spreadByes(matches);
+    }
+  }
+  return spreadByes([...Array(byes)].map((_, i) => ({ a: entries[i], b: null })).concat(pairUp(entries.slice(byes))));
+}
+const pairUp = (l) => { const r = []; for (let i = 0; i < l.length; i += 2) r.push({ a: l[i], b: l[i + 1] }); return r; };
+// Espalha os "passa direto" para não se enfrentarem logo na fase seguinte
+function spreadByes(matches) {
+  const byes = shuffle(matches.filter(m => !m.b)), real = shuffle(matches.filter(m => m.b)), out = [];
+  while (byes.length || real.length) { if (byes.length) out.push(byes.pop()); if (real.length) out.push(real.pop()); }
+  return out;
+}
+function matchWinner(m, polls) {
+  if (m.winner) return m.winner;
+  if (!m.b) return 'a';
+  const p = polls.find(x => x.id === m.poll);
+  if (!p || !isEnded(p)) return null;
+  const vs = VOTES.get(p.id) || [];
+  const na = vs.filter(v => v.option === 'o0').length, nb = vs.filter(v => v.option === 'o1').length;
+  return na === nb ? null : (na > nb ? 'a' : 'b');
+}
+
+// Chave do mata-mata (galera e admin veem)
+function bracketView(t, admin) {
+  if (!t.rounds?.length) return '';
+  const box = h('section', { class: 'box', style: 'margin-bottom:28px' });
+  box.append(h('div', { class: 'poll-head' }, h('h2', { text: 'Mata-mata' }), t.champion ? h('span', { class: 'pill ok', text: 'Terminou' }) : h('span', { class: 'pill blue', text: t.rounds[t.rounds.length - 1].name })));
+  if (t.champion) box.append(h('div', { class: 'champ' }, h('div', { class: 'mini', text: 'Frase campeã' }), h('div', { class: 'big', text: `“${t.champion.text}”` }), h('div', { class: 'note', text: `— ${t.champion.byName}` })));
+  for (const r of [...t.rounds].reverse()) {
+    box.append(h('h3', { text: r.name, style: 'margin:18px 0 8px' }));
+    for (const m of r.matches) {
+      const line = (e, side) => e ? h('div', { class: 'duel' + (m.winner === side ? ' win' : '') }, h('span', { text: `“${short(e.text, 90)}”` }), h('span', { class: 'note', text: ` — ${e.byName}` })) : null;
+      box.append(h('div', { class: 'match' }, line(m.a, 'a'), m.b ? line(m.b, 'b') : h('div', { class: 'note', text: 'Passou direto (sorteio)' })));
+    }
+  }
+  return box;
+}
+
+function tournamentTab(S, me) {
+  const t = S.tour;
+  const wrap = h('div');
+  if (!t) { wrap.append(tourSetupForm()); return wrap; }
+  const cards = (t.cards || []).map(id => S.polls.find(p => p.id === id)).filter(Boolean);
+  const content = h('div');
+  wrap.append(content);
+  for (const p of cards) watchVotes(p.id);
+  for (const r of t.rounds || []) for (const m of r.matches) if (m.poll) watchVotes(m.poll);
+  const paint = () => content.replaceChildren(t.status === 'cards' ? cardsStage(t, cards, S) : knockoutStage(t, S));
+  tourPaint = () => { if (content.isConnected && !body_has_dirty()) paint(); };
+  paint();
+  {
+    const reset = h('button', { class: 'danger sm', text: 'Apagar torneio inteiro' });
+    let armed = false;
+    reset.onclick = async () => {
+      if (!armed) { armed = true; reset.textContent = 'Toque de novo: apaga cards, duelos e votos do torneio'; setTimeout(() => { armed = false; reset.textContent = 'Apagar torneio inteiro'; }, 5000); return; }
+      reset.disabled = true;
+      try {
+        const ids = [...(t.cards || []), ...(t.rounds || []).flatMap(r => r.matches.map(m => m.poll).filter(Boolean))];
+        const b = writeBatch(db); for (const id of ids) b.delete(doc(db, 'polls', id)); b.delete(TOUR); await b.commit();
+      } catch (e) { reset.textContent = errMsg(e); reset.disabled = false; }
+    };
+    wrap.append(h('div', { style: 'margin-top:24px' }, reset));
+  }
+  return wrap;
+}
+const body_has_dirty = () => !!document.querySelector('#app form[data-dirty]');
+
+function tourSetupForm() {
+  const ta = h('textarea', { id: 'tf', rows: '12', style: 'min-height:240px', placeholder: 'Vilela: chegou atrasado e ainda reclamou do horário\nBrum: isso aí é só fase\n...' });
+  const dl = deadlineInput('td', Date.now() + 24 * 3600e3);
+  const err = h('div', { class: 'err', role: 'alert' });
+  const preview = h('div');
+  let groups = null;
+  const shuffleBtn = h('button', { type: 'button', class: 'main', text: 'Embaralhar' });
+  const create = h('button', { type: 'submit', class: 'hot', text: 'Criar cards e abrir votação', style: 'display:none' });
+  function doShuffle() {
+    err.textContent = ''; form.dataset.dirty = '1';
+    const { items, errors } = parsePhrases(ta.value);
+    if (errors.length) { err.textContent = errors.slice(0, 3).join(' '); return; }
+    if (items.length < 4) { err.textContent = 'Coloque pelo menos 4 frases.'; return; }
+    const r = groupPhrases(items);
+    if (r.error) { err.textContent = r.error; groups = null; preview.replaceChildren(); create.style.display = 'none'; return; }
+    groups = r.groups;
+    const outsiders = [...new Set(items.filter(i => !i.by).map(i => i.byName))];
+    preview.replaceChildren(
+      h('p', { class: 'note', text: `${items.length} frases em ${groups.length} card${groups.length > 1 ? 's' : ''}. As 2 mais votadas de cada card vão pro mata-mata (${groups.length * 2} frases).` }),
+      outsiders.length ? h('div', { class: 'banner', text: `Não estão na lista de participantes: ${outsiders.join(', ')}. As frases entram, mas essas pessoas não ficam impedidas de votar (não têm acesso mesmo).` }) : '',
+      ...groups.map((g, i) => h('div', { class: 'prev' }, h('div', { class: 'mini', text: `Card ${i + 1}` }), ...g.map(e => h('div', { class: 'duel' }, h('span', { text: `“${e.text}”` }), h('span', { class: 'note', text: ` — ${e.byName}` }))))));
+    shuffleBtn.textContent = 'Embaralhar de novo';
+    create.style.display = '';
+  }
+  shuffleBtn.onclick = doShuffle;
+  const form = h('form', {
+    class: 'box', oninput: (e) => { form.dataset.dirty = '1'; if (e.target === ta) { groups = null; create.style.display = 'none'; preview.replaceChildren(); shuffleBtn.textContent = 'Embaralhar'; } },
+    onsubmit: async (e) => {
+      e.preventDefault(); err.textContent = '';
+      if (!groups) return (err.textContent = 'Embaralhe antes de criar.');
+      const closesAt = readDeadline(dl, err); if (!closesAt) return;
+      create.disabled = true;
+      try {
+        const b = writeBatch(db), ids = [];
+        groups.forEach((g, i) => {
+          const ref = doc(collection(db, 'polls')); ids.push(ref.id);
+          b.set(ref, phrasePoll(`Card ${i + 1}`, 'Qual dessas frases é a melhor?', g, closesAt, i + 1, 'card'));
+        });
+        b.set(TOUR, { status: 'cards', cards: ids, picks: {}, rounds: [], champion: null, createdBy: UID, createdAt: serverTimestamp() });
+        await b.commit();
+        delete form.dataset.dirty; hubRender();
+      } catch (x) { err.textContent = errMsg(x); create.disabled = false; }
+    }
+  },
+    h('h2', { text: 'Novo torneio de frases', style: 'margin-bottom:8px' }),
+    h('p', { class: 'note', style: 'margin-top:0', text: 'Uma frase por linha, no formato "Nome: frase". O sistema embaralha em cards de 4 ou 5 frases, sem repetir a mesma pessoa no mesmo card. Quem disse uma frase do card não vota nele.' }),
+    h('div', { class: 'field' }, h('label', { for: 'tf', text: 'Frases' }), ta),
+    h('div', { class: 'field' }, h('label', { for: 'td', text: 'Votação dos cards termina em' }), dl),
+    h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px' }, shuffleBtn, create), err, preview);
+  return form;
+}
+
+function cardsStage(t, cards, S) {
+  const box = h('div');
+  let allDone = true;
+  const qualified = [];
+  for (const p of cards) {
+    const ended = isEnded(p);
+    const r = cardResult(p, t.picks);
+    if (!ended || r.need) allDone = false;
+    if (ended && !r.need) qualified.push(...r.winners.map(x => entryOf(p, x.o)));
+    const winIds = new Set(r.winners.map(x => x.o.id));
+    const sec = h('section', { class: 'box', style: 'margin-bottom:14px' },
+      h('div', { class: 'poll-head' }, h('h3', { text: p.title }),
+        h('span', { class: 'pill ' + (ended ? '' : 'warn'), text: ended ? 'Encerrado' : leftText(p) || 'Aberto' })));
+    for (const x of tally(p)) {
+      const tiedHere = r.need && r.tied.some(y => y.o.id === x.o.id);
+      const row = h('div', { class: 'duel' + (ended && winIds.has(x.o.id) && !r.need ? ' win' : '') + (winIds.has(x.o.id) && r.need ? ' win' : '') },
+        h('span', { text: `${x.n} · “${short(x.o.label, 90)}”` }), h('span', { class: 'note', text: ` — ${x.o.byName}` }));
+      if (ended && tiedHere) {
+        const cur = (t.picks?.[p.id] || []).filter(id => r.tied.some(y => y.o.id === id));
+        const chosen = cur.includes(x.o.id);
+        const pick = h('button', { class: (chosen ? 'main' : 'ghost') + ' sm', text: chosen ? 'Escolhida ✓ (desmarcar)' : 'Passa esta', style: 'margin-left:8px' });
+        pick.onclick = act(pick, () => {
+          const next = chosen ? cur.filter(id => id !== x.o.id) : [...cur, x.o.id].slice(-r.need);
+          return updateDoc(TOUR, { [`picks.${p.id}`]: next });
+        });
+        row.append(pick);
+      }
+      sec.append(row);
+    }
+    if (ended && r.need) { const got = (t.picks?.[p.id] || []).filter(id => r.tied.some(y => y.o.id === id)).length; sec.append(h('div', { class: 'banner', text: `Empate na vaga: escolha ${r.need === 1 ? 'qual frase passa' : r.need + ' frases que passam'} entre as empatadas${r.need > 1 ? ` (${got} de ${r.need})` : ''}.` })); }
+    if (ended && r.picked) {
+      const undo = h('button', { class: 'ghost sm', text: 'Refazer escolha do empate', style: 'margin-top:8px' });
+      undo.onclick = act(undo, () => updateDoc(TOUR, { [`picks.${p.id}`]: [] }));
+      sec.append(undo);
+    }
+    box.append(sec);
+  }
+  const dl = deadlineInput('kd', Date.now() + 24 * 3600e3);
+  const err = h('div', { class: 'err', role: 'alert' });
+  const go = h('button', { type: 'button', class: 'hot', text: 'Começar mata-mata', disabled: !allDone || qualified.length < 2 });
+  go.onclick = async () => {
+    err.textContent = '';
+    const closesAt = readDeadline(dl, err); if (!closesAt) return;
+    go.disabled = true;
+    try {
+      const matches = firstRound(qualified);
+      const name = roundName(matches.length);
+      const b = writeBatch(db);
+      let seq = 1;
+      const out = matches.map(m => {
+        if (!m.b) return { a: m.a, b: null, poll: null, winner: 'a' };
+        const ref = doc(collection(db, 'polls'));
+        b.set(ref, phrasePoll(`${name} · Duelo ${seq}`, 'Qual frase é melhor?', [m.a, m.b], closesAt, 100 + seq++, 'duel'));
+        return { a: m.a, b: m.b, poll: ref.id, winner: null };
+      });
+      b.update(TOUR, { status: 'knockout', qualified, rounds: [{ name, matches: out }] });
+      await b.commit(); go.closest('form')?.removeAttribute('data-dirty'); hubRender();
+    } catch (x) { err.textContent = errMsg(x); go.disabled = false; }
+  };
+  box.append(h('form', { class: 'box', oninput: (e) => { e.currentTarget.dataset.dirty = '1'; }, onsubmit: (e) => e.preventDefault() },
+    h('h3', { text: 'Mata-mata', style: 'margin-bottom:8px' }),
+    h('p', { class: 'note', style: 'margin-top:0', text: allDone ? `Tudo pronto: ${qualified.length} frases classificadas. Frases do mesmo card não se enfrentam na primeira fase.` : 'O botão libera quando todos os cards acabarem e os empates forem resolvidos.' }),
+    h('div', { class: 'field' }, h('label', { for: 'kd', text: 'Votação desta fase termina em' }), dl), go, err));
+  return box;
+}
+
+function knockoutStage(t, S) {
+  const box = h('div');
+  if (t.champion) { box.append(bracketView(t, true)); return box; }
+  const r = t.rounds[t.rounds.length - 1];
+  let ready = true;
+  const sec = h('section', { class: 'box', style: 'margin-bottom:14px' }, h('h3', { text: r.name, style: 'margin-bottom:8px' }));
+  r.matches.forEach((m, i) => {
+    const p = S.polls.find(x => x.id === m.poll);
+    const w = matchWinner(m, S.polls);
+    if (!w) ready = false;
+    const vs = m.poll ? (VOTES.get(m.poll) || []) : [];
+    const n = (o) => vs.filter(v => v.option === o).length;
+    const mbox = h('div', { class: 'match' });
+    if (!m.b) { mbox.append(h('div', { class: 'duel win' }, h('span', { text: `“${short(m.a.text, 90)}”` }), h('span', { class: 'note', text: ` — ${m.a.byName} · passou direto` }))); sec.append(mbox); return; }
+    const ended = p ? isEnded(p) : true;
+    mbox.append(h('div', { class: 'mini', text: `Duelo ${i + 1} · ${ended ? 'encerrado' : (p ? leftText(p) : '')}` }));
+    for (const [side, e, o] of [['a', m.a, 'o0'], ['b', m.b, 'o1']]) {
+      const row = h('div', { class: 'duel' + (w === side ? ' win' : '') }, h('span', { text: `${n(o)} · “${short(e.text, 90)}”` }), h('span', { class: 'note', text: ` — ${e.byName}` }));
+      if (ended && !w) {
+        const pick = h('button', { class: 'ghost sm', text: 'Passa esta', style: 'margin-left:8px' });
+        pick.onclick = act(pick, () => { const rounds = structuredClone(t.rounds); rounds[rounds.length - 1].matches[i].winner = side; return updateDoc(TOUR, { rounds }); });
+        row.append(pick);
+      }
+      mbox.append(row);
+    }
+    if (ended && !w) mbox.append(h('div', { class: 'banner', text: 'Empate: escolha qual frase passa.' }));
+    sec.append(mbox);
+  });
+  box.append(sec);
+  const winners = ready ? r.matches.map(m => (matchWinner(m, S.polls) === 'a' ? m.a : m.b)) : [];
+  const last = r.matches.length === 1;
+  const dl = deadlineInput('nd', Date.now() + 24 * 3600e3);
+  const err = h('div', { class: 'err', role: 'alert' });
+  const go = h('button', { type: 'button', class: 'hot', text: last ? 'Encerrar e mostrar a campeã' : `Começar ${roundName(r.matches.length / 2)}`, disabled: !ready });
+  go.onclick = async () => {
+    err.textContent = '';
+    const rounds = structuredClone(t.rounds);
+    rounds[rounds.length - 1].matches.forEach((m) => { m.winner = matchWinner(m, S.polls); });
+    if (last) { go.disabled = true; try { await updateDoc(TOUR, { rounds, status: 'done', champion: winners[0] }); go.closest('form')?.removeAttribute('data-dirty'); hubRender(); } catch (x) { err.textContent = errMsg(x); go.disabled = false; } return; }
+    const closesAt = readDeadline(dl, err); if (!closesAt) return;
+    go.disabled = true;
+    try {
+      const name = roundName(winners.length / 2), b = writeBatch(db);
+      const base = 100 * (rounds.length + 1);
+      const matches = pairUp(winners).map((m, i) => {
+        const ref = doc(collection(db, 'polls'));
+        b.set(ref, phrasePoll(`${name} · Duelo ${i + 1}`, 'Qual frase é melhor?', [m.a, m.b], closesAt, base + i, 'duel'));
+        return { a: m.a, b: m.b, poll: ref.id, winner: null };
+      });
+      rounds.push({ name, matches });
+      b.update(TOUR, { rounds });
+      await b.commit(); go.closest('form')?.removeAttribute('data-dirty'); hubRender();
+    } catch (x) { err.textContent = errMsg(x); go.disabled = false; }
+  };
+  box.append(h('form', { class: 'box', oninput: (e) => { e.currentTarget.dataset.dirty = '1'; }, onsubmit: (e) => e.preventDefault() },
+    h('p', { class: 'note', style: 'margin-top:0', text: ready ? 'Todos os duelos desta fase acabaram.' : 'O botão libera quando todos os duelos acabarem e os empates forem resolvidos.' }),
+    last ? '' : h('div', { class: 'field' }, h('label', { for: 'nd', text: 'Votação da próxima fase termina em' }), dl), go, err));
+  box.append(bracketView(t, true));
+  return box;
 }
 
 // ---------- Admins (só dono) ----------

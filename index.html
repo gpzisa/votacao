@@ -94,9 +94,20 @@ button.sm{min-height:38px;padding:6px 12px;font-size:14px;border-radius:10px}
 .swatches input[type=color]{width:40px;height:34px;min-height:0;padding:2px;border-radius:8px}
 .mini{font-size:13px;font-weight:600;margin:10px 0 6px;color:var(--mute)}
 .editbox{margin-top:16px;padding-top:6px;border-top:2px dashed var(--line)}
+.opts.quotes{grid-template-columns:repeat(auto-fill,minmax(230px,1fr))}
+.opt.quote{min-height:0;justify-content:flex-start;gap:12px}
+.opt.quote .ini{width:40px;height:40px;font-size:15px;border-radius:12px}
+.opt.quote .lbl{font-weight:700;font-size:16px;line-height:1.38}
+.opt.quote .lbl .q::before{content:"\201C"}.opt.quote .lbl .q::after{content:"\201D"}
+.opt.quote .lbl .sub{font-size:14px;margin-top:6px}
+.match{padding:10px 0;border-bottom:1px solid var(--line)}.match:last-child{border-bottom:0}
+.duel{padding:6px 10px;border-radius:10px;margin:3px 0;overflow-wrap:anywhere}
+.duel.win{background:color-mix(in srgb,var(--ok) 14%,var(--card));box-shadow:inset 3px 0 0 var(--ok)}
+.prev{border:1px dashed var(--line);border-radius:14px;padding:10px 12px;margin-top:10px}
+.champ{margin-top:12px;padding:16px;border-radius:16px;background:color-mix(in srgb,var(--hot) 14%,var(--card));box-shadow:inset 4px 0 0 var(--hot)}
 @keyframes r{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
-@media (max-width:600px){.opts{grid-template-columns:repeat(2,minmax(0,1fr))}.opt{min-height:130px}.grid2{grid-template-columns:1fr}.cardedit{grid-template-columns:1fr}.cardedit .opt{max-width:180px}.who{font-size:12px}}
+@media (max-width:600px){.opts{grid-template-columns:repeat(2,minmax(0,1fr))}.opt{min-height:130px}.grid2{grid-template-columns:1fr}.cardedit{grid-template-columns:1fr}.opts.quotes{grid-template-columns:1fr}.cardedit .opt{max-width:180px}.who{font-size:12px}}
 </style>
 </head>
 <body>
@@ -105,6 +116,6 @@ button.sm{min-height:38px;padding:6px 12px;font-size:14px;border-radius:10px}
   <div class="who" id="who"></div>
 </header>
 <main id="app"><div class="spin" aria-label="Carregando"></div></main>
-<script type="module" src="app.js?v=3"></script>
+<script type="module" src="app.js?v=4"></script>
 </body>
 </html>
