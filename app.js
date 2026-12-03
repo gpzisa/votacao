@@ -14,7 +14,7 @@ const PEOPLE = [
   ['vilela', 'Vilela'], ['flavio', 'Flávio'], ['brum', 'Brum'], ['claudio', 'Claudio'], ['ednaldo', 'Ednaldo'],
   ['felipe', 'Felipe'], ['filipe', 'Filipe'], ['john', 'John'], ['jv', 'JV'], ['kaiki', 'Kaíki'],
   ['luiskayky', 'Luís kayky'], ['mineiro', 'Mineiro'], ['natanael', 'Natanael'], ['nicolas', 'Nicolas'], ['paulo', 'Paulo'],
-  ['pedro', 'Pedro'], ['kalleb', 'Kalleb'], ['barroso', 'Barroso'], ['vitor', 'Vitor'], ['weslley', 'Weslley']
+  ['pedro', 'Pedro'], ['kalleb', 'Kalleb'], ['barroso', 'Barroso'], ['vitor', 'Vitor'], ['weslley', 'Weslley'], ['gustavo', 'Gustavo']
 ];
 const NAME = Object.fromEntries(PEOPLE);
 const COLORS = ['#ff4f1f', '#3046ff', '#0f8a4a', '#a3359b', '#d97706', '#0e7490', '#be123c', '#4d7c0f'];
@@ -448,7 +448,7 @@ function newPollForm() {
     opts.append(row);
   }
   addOpt(); addOpt();
-  const allBtn = h('button', { type: 'button', class: 'ghost sm', text: 'Adicionar as 20 pessoas', onclick: () => { opts.replaceChildren(); PEOPLE.forEach(([id]) => addOpt(id)); } });
+  const allBtn = h('button', { type: 'button', class: 'ghost sm', text: `Adicionar as ${PEOPLE.length} pessoas`, onclick: () => { opts.replaceChildren(); PEOPLE.forEach(([id]) => addOpt(id)); } });
   const save = h('button', { type: 'submit', class: 'hot', text: 'Criar votação' });
   const form = h('form', {
     class: 'box',

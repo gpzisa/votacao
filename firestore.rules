@@ -12,7 +12,7 @@ service cloud.firestore {
         'ednaldo': 'Ednaldo', 'felipe': 'Felipe', 'filipe': 'Filipe', 'john': 'John',
         'jv': 'JV', 'kaiki': 'Kaíki', 'luiskayky': 'Luís kayky', 'mineiro': 'Mineiro',
         'natanael': 'Natanael', 'nicolas': 'Nicolas', 'paulo': 'Paulo', 'pedro': 'Pedro',
-        'kalleb': 'Kalleb', 'barroso': 'Barroso', 'vitor': 'Vitor', 'weslley': 'Weslley'
+        'kalleb': 'Kalleb', 'barroso': 'Barroso', 'vitor': 'Vitor', 'weslley': 'Weslley', 'gustavo': 'Gustavo'
       };
     }
     function signedIn() { return request.auth != null; }
