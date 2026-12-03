@@ -9,7 +9,7 @@ import {
   onSnapshot, query, orderBy, writeBatch, serverTimestamp, Timestamp
 } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 
-// ---------- Pessoas: ficam no banco (invites/{código}), não no código público ----------
+// ---------- Pessoas: ficam no banco (config/people), não no código público ----------
 let PEOPLE = [];   // [[id, nome], ...]
 let NAME = {};     // id -> nome
 function setPeople(map) {
@@ -17,14 +17,8 @@ function setPeople(map) {
   PEOPLE = Object.entries(NAME).sort((a, b) => a[1].localeCompare(b[1], 'pt-BR'));
 }
 const slug = (s) => String(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
-function newCode() {
-  const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789', b = new Uint8Array(24);
-  crypto.getRandomValues(b); return [...b].map(x => abc[x % abc.length]).join('');
-}
-const INVITE_KEY = 'vg-convite';
-function savedCode() { try { return localStorage.getItem(INVITE_KEY) || ''; } catch { return ''; } }
-function saveCode(c) { try { localStorage.setItem(INVITE_KEY, c); } catch { /* ok */ } }
-const inviteLink = (code) => `${location.origin}${location.pathname}#c-${code}`;
+const PEOPLE_DOC = () => doc(db, 'config', 'people');
+const CLAIMS = () => collection(db, 'claims');
 const COLORS = ['#ff4f1f', '#3046ff', '#0f8a4a', '#a3359b', '#d97706', '#0e7490', '#be123c', '#4d7c0f'];
 
 // ---------- Helpers de DOM seguros ----------
@@ -175,9 +169,6 @@ onAuthStateChanged(auth, (u) => {
 window.addEventListener('hashchange', route);
 function route() {
   if (!UID) return;
-  // Link de convite: guarda o código e tira ele da barra de endereço (não vaza em print ou link copiado)
-  const m = location.hash.match(/^#c-([A-Za-z0-9]{16,64})$/);
-  if (m) { saveCode(m[1]); history.replaceState(null, '', location.pathname + location.search); }
   clearSubs(); watchSite();
   location.hash === '#admin' ? adminView() : voterView();
 }
@@ -207,63 +198,85 @@ async function touchLastSeen() {
   try { await updateDoc(doc(db, 'requests', UID), { lastSeen: serverTimestamp(), device: deviceLabel() }); } catch { /* ok */ }
 }
 
-async function openLogin(prefill) {
-  const code = savedCode();
-  if (!code) return invalidView();
+async function openLogin() {
   show(h('div', { class: 'spin' }));
-  const inv = await getDoc(doc(db, 'invites', code)).catch(() => null);
-  if (!inv?.exists() || !Object.keys(inv.data().people || {}).length) return invalidView();
-  setPeople(inv.data().people);
-  loginView(code, prefill);
+  const pd = await getDoc(PEOPLE_DOC()).catch(() => null);
+  if (!pd?.exists() || !Object.keys(pd.data().people || {}).length) return noPeopleView();
+  setPeople(pd.data().people);
+  loginView();
 }
-function invalidView() {
+function noPeopleView() {
   $who.textContent = '';
   show(h('div', { class: 'box center' },
-    h('h2', { text: 'Link inválido' }),
-    h('p', { class: 'lead', style: 'margin:10px auto 0', text: 'Este endereço só funciona com o link de convite. Peça o link para quem organiza.' })));
+    h('h2', { text: 'Ainda não abriu' }),
+    h('p', { class: 'lead', style: 'margin:10px auto 0', text: 'A lista de participantes ainda não foi cadastrada. Volte daqui a pouco.' })));
 }
 
-function loginView(code, prefill) {
-  let picked = prefill?.nameId || null;
-  const phone = h('input', { id: 'phone', type: 'tel', inputmode: 'numeric', autocomplete: 'tel', placeholder: '(21) 99999-9999', value: prefill ? fmtPhone(prefill.phone) : '' });
-  phone.addEventListener('input', () => { phone.value = fmtPhone(phone.value); });
+// Cada nome fica preso a UM aparelho: o primeiro que escolher fica com ele (claims/{nome}).
+function loginView() {
+  let picked = null, taken = {};
   const err = h('div', { class: 'err', role: 'alert' });
-  const chips = PEOPLE.map(([id, name]) => h('button', {
-    type: 'button', class: 'chip', 'aria-pressed': String(id === picked), text: name,
-    onclick: (e) => { picked = id; for (const c of chips) c.setAttribute('aria-pressed', String(c === e.currentTarget)); }
-  }));
-  const btn = h('button', { class: 'main', type: 'submit', text: prefill ? 'Atualizar pedido' : 'Pedir acesso' });
+  const grid = h('div', { class: 'names', role: 'group' });
+  const btn = h('button', { class: 'main', type: 'submit', text: 'Entrar com este nome' });
+  function paint() {
+    if (picked && taken[picked] && taken[picked] !== UID) picked = null;
+    grid.replaceChildren(...PEOPLE.map(([id, name]) => {
+      const busy = !!taken[id] && taken[id] !== UID;
+      return h('button', {
+        type: 'button', class: 'chip' + (busy ? ' taken' : ''), 'aria-pressed': String(id === picked), disabled: busy,
+        title: busy ? 'Esse nome já está em uso em outro aparelho' : null,
+        onclick: () => { picked = id; paint(); }
+      }, h('span', { class: 'nm', text: name }), busy ? h('span', { class: 'tk', text: 'em uso' }) : null);
+    }));
+  }
+  const u = onSnapshot(CLAIMS(), (s) => { taken = Object.fromEntries(s.docs.map(d => [d.id, d.data().uid])); paint(); }, () => {});
+  subs.add(u);
   const form = h('form', {
     onsubmit: async (e) => {
       e.preventDefault(); err.textContent = '';
-      let d = digits(phone.value); if (d.length < 10 || d.length > 13) return (err.textContent = 'Digite seu número com DDD.');
       if (!picked) return (err.textContent = 'Escolha quem você é.');
       btn.disabled = true;
       try {
-        const ref = doc(db, 'requests', UID);
-        const data = { nameId: picked, name: NAME[picked], phone: d, device: deviceLabel(), invite: code, lastSeen: serverTimestamp() };
-        if (prefill) await updateDoc(ref, data); else await setDoc(ref, { ...data, createdAt: serverTimestamp() });
-        waitingView({ ...data });
-      } catch (x) { err.textContent = errMsg(x); btn.disabled = false; }
+        const b = writeBatch(db);
+        const data = { nameId: picked, name: NAME[picked], device: deviceLabel(), createdAt: serverTimestamp(), lastSeen: serverTimestamp() };
+        b.set(doc(db, 'requests', UID), data);
+        b.set(doc(db, 'claims', picked), { uid: UID, at: serverTimestamp() });
+        await b.commit();
+        u(); subs.delete(u);
+        waitingView(data);
+      } catch (x) {
+        err.textContent = x?.code?.includes('permission-denied') ? 'Esse nome acabou de ser pego em outro aparelho. Escolha o seu.' : errMsg(x);
+        btn.disabled = false;
+      }
     }
   },
-    h('div', { class: 'field' }, h('label', { for: 'phone', text: 'Seu número de telefone' }), phone),
-    h('div', { class: 'field' }, h('label', { text: 'Quem é você?' }), h('div', { class: 'names', role: 'group' }, chips)),
+    h('div', { class: 'field' }, h('label', { text: 'Quem é você?' }), grid),
     btn, err,
-    h('p', { class: 'note', text: 'Seu número fica visível só para os administradores. Cada nome fica preso a um número: só quem tem o número certo entra com aquele nome.' })
+    h('p', { class: 'note', text: 'Cada nome só pode ser usado em um aparelho. Escolhendo, o nome fica preso a este celular: ninguém mais entra como você.' })
   );
+  paint();
   show(h('h1', { text: 'Entrar para votar' }),
-    h('p', { class: 'lead', text: 'Escolha seu nome e informe seu telefone. Um administrador precisa liberar este aparelho antes de você votar.' }),
+    h('p', { class: 'lead', text: 'Escolha seu nome. Um administrador libera este aparelho e a votação abre aqui sozinha.' }),
     h('div', { class: 'box' }, form));
 }
 
 function waitingView(r) {
+  const err = h('div', { class: 'err', role: 'alert' });
+  const change = h('button', { class: 'ghost', text: 'Escolhi o nome errado' });
+  change.onclick = async () => {
+    change.disabled = true;
+    try {
+      const b = writeBatch(db);
+      b.delete(doc(db, 'claims', r.nameId)); b.delete(doc(db, 'requests', UID));
+      await b.commit(); openLogin();
+    } catch (x) { err.textContent = errMsg(x); change.disabled = false; }
+  };
   show(h('div', { class: 'box center' },
     h('div', { class: 'spin', style: 'margin:10px auto 18px' }),
     h('h2', { text: 'Aguardando liberação' }),
-    h('p', { class: 'lead', style: 'margin:10px auto 18px', text: `Pedido enviado como ${r.name} (${fmtPhone(r.phone)}). Assim que um administrador liberar este aparelho, a votação abre aqui sozinha.` }),
-    h('button', { class: 'ghost', text: 'Corrigir nome ou telefone', onclick: () => openLogin(r) }),
-    h('p', { class: 'note', style: 'margin-top:18px', text: 'Se você limpar os dados do navegador ou trocar de aparelho, vai precisar pedir de novo.' })
+    h('p', { class: 'lead', style: 'margin:10px auto 18px', text: `Você entrou como ${r.name}. Esse nome já está preso a este aparelho. Assim que um administrador liberar, a votação abre aqui sozinha.` }),
+    change, err,
+    h('p', { class: 'note', style: 'margin-top:18px', text: 'Se você limpar os dados do navegador ou trocar de aparelho, peça para um admin soltar seu nome.' })
   ));
 }
 
@@ -402,7 +415,7 @@ function noAccessView() {
 
 // ---------- Hub ----------
 function adminHub(me) {
-  const S = { requests: [], members: [], names: {}, polls: [], admins: [], invite: null, tour: null };
+  const S = { requests: [], members: [], claims: {}, polls: [], admins: [], people: null, tour: null };
   let tab = 'pedidos';
   const tabsEl = h('div', { class: 'tabs', role: 'tablist' });
   const body = h('div');
@@ -410,30 +423,24 @@ function adminHub(me) {
     h('p', { class: 'lead', text: me.owner ? 'Você é dono: libera aparelhos, cria votações e dá permissão de admin para outras pessoas.' : 'Você é admin: libera aparelhos, acompanha as entradas e cria votações.' }),
     tabsEl, body);
 
-  const TABS = [['pedidos', 'Pedidos'], ['aparelhos', 'Aparelhos liberados'], ['enquetes', 'Votações'], ['torneio', 'Torneio'], ['convite', 'Convite'], ['competicao', 'Competição'], ...(me.owner ? [['admins', 'Admins'], ['telefones', 'Telefones']] : [])];
+  const TABS = [['pedidos', 'Pedidos'], ['aparelhos', 'Aparelhos liberados'], ['enquetes', 'Votações'], ['torneio', 'Torneio'], ['participantes', 'Participantes'], ['competicao', 'Competição'], ...(me.owner ? [['admins', 'Admins']] : [])];
   function render() {
     clearTabSubs(); tourPaint = null;
     const pending = S.requests.filter(r => !S.members.some(m => m.id === r.id));
     tabsEl.replaceChildren(...TABS.map(([k, l]) => h('button', { role: 'tab', 'aria-selected': String(tab === k), onclick: () => { tab = k; render(); } },
       l, k === 'pedidos' && pending.length ? h('span', { class: 'n', text: pending.length }) : null)));
-    const views = { pedidos: () => requestsTab(S, pending, me), aparelhos: () => membersTab(S, me), enquetes: () => pollsTab(S, me), competicao: () => siteTab(), torneio: () => tournamentTab(S, me), convite: () => inviteTab(S, me), admins: () => adminsTab(S), telefones: () => phonesTab(S) };
+    const views = { pedidos: () => requestsTab(S, pending, me), aparelhos: () => membersTab(S, me), enquetes: () => pollsTab(S, me), competicao: () => siteTab(), torneio: () => tournamentTab(S, me), participantes: () => peopleTab(S, me), admins: () => adminsTab(S) };
     body.replaceChildren(views[tab]());
   }
   // Não re-renderiza enquanto o admin está editando algum formulário
   const safeRender = () => { if (body.querySelector('form[data-dirty]')) return; render(); };
   hubRender = render;
   listen(collection(db, 'requests'), s => { S.requests = s.docs.map(d => ({ id: d.id, ...d.data() })); safeRender(); });
-  listen(collection(db, 'members'), s => { S.members = s.docs.map(d => ({ id: d.id, ...d.data() })); safeRender(); });
-  listen(collection(db, 'names'), s => { S.names = Object.fromEntries(s.docs.map(d => [d.id, d.data()])); safeRender(); });
+  listen(collection(db, 'members'), s => { S.members = s.docs.map(d => ({ id: d.id, ...d.data() })); migrateClaims(S); safeRender(); });
+  listen(CLAIMS(), s => { S.claims = Object.fromEntries(s.docs.map(d => [d.id, d.data()])); migrateClaims(S); safeRender(); });
   listen(query(collection(db, 'polls'), orderBy('createdAt', 'desc')), s => { S.polls = s.docs.map(d => ({ id: d.id, ...d.data() })); safeRender(); });
   listen(TOUR, s => { S.tour = s.exists() ? s.data() : null; safeRender(); });
-  let peopleUnsub = null;
-  listen(doc(db, 'config', 'invite'), s => {
-    S.invite = s.exists() ? s.data() : null;
-    peopleUnsub?.(); peopleUnsub = null;
-    if (S.invite?.code) peopleUnsub = listen(doc(db, 'invites', S.invite.code), p => { setPeople(p.data()?.people); safeRender(); });
-    else { setPeople({}); safeRender(); }
-  });
+  listen(PEOPLE_DOC(), s => { S.people = s.exists() ? s.data().people : null; setPeople(S.people); safeRender(); });
   if (me.owner) listen(collection(db, 'admins'), s => { S.admins = s.docs.map(d => ({ id: d.id, ...d.data() })); safeRender(); });
   render();
 }
@@ -445,35 +452,42 @@ function act(btn, fn) {
   return async () => { btn.disabled = true; try { await fn(); } catch (e) { btn.disabled = false; btn.textContent = errMsg(e); } };
 }
 
+// Aparelhos liberados antes da trava por aparelho ganham a trava do nome (uma vez só)
+const migrated = new Set();
+function migrateClaims(S) {
+  for (const m of S.members) {
+    if (S.claims[m.nameId] || migrated.has(m.nameId) || !NAME[m.nameId]) continue;
+    migrated.add(m.nameId);
+    setDoc(doc(db, 'claims', m.nameId), { uid: m.id, at: serverTimestamp() }).catch(() => {});
+  }
+}
+// Solta o nome: tira a trava, o pedido e a liberação daquele aparelho
+function releaseName(uid, nameId, S) {
+  const b = writeBatch(db);
+  if (S.claims[nameId]?.uid === uid) b.delete(doc(db, 'claims', nameId));
+  b.delete(doc(db, 'requests', uid));
+  if (S.members.some(m => m.id === uid)) b.delete(doc(db, 'members', uid));
+  return b.commit();
+}
+
 // ---------- Pedidos ----------
 function requestsTab(S, pending, me) {
-  if (!S.invite?.code) return h('div', { class: 'box empty', text: me.owner ? 'Primeiro passo: abra a aba Convite, cadastre os participantes e gere o link de convite.' : 'O dono ainda não criou o link de convite.' });
-  if (!pending.length) return h('div', { class: 'box empty', text: 'Nenhum pedido esperando. Quando alguém pedir acesso, aparece aqui.' });
+  if (!S.people) return h('div', { class: 'box empty', text: me.owner ? 'Primeiro passo: abra a aba Participantes e cadastre os nomes.' : 'O dono ainda não cadastrou os participantes.' });
+  if (!pending.length) return h('div', { class: 'box empty', text: 'Nenhum pedido esperando. Quando alguém escolher o nome, aparece aqui.' });
   const box = h('div', { class: 'box' });
   for (const r of pending.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0))) {
-    const bound = S.names[r.nameId];
-    const others = S.members.filter(m => m.nameId === r.nameId).length;
-    const tags = [];
-    let ok = true;
-    if (!bound) tags.push(h('span', { class: 'pill blue', text: 'Primeiro acesso deste nome: vai fixar este número' }));
-    else if (bound.phone === r.phone) tags.push(h('span', { class: 'pill ok', text: '✓ Telefone confere' }));
-    else { ok = false; tags.push(h('span', { class: 'pill bad', text: '✕ Telefone diferente do vinculado a este nome' })); }
-    if (others) tags.push(h('span', { class: 'pill warn', text: `${r.name} já tem ${others} aparelho${others > 1 ? 's' : ''} liberado${others > 1 ? 's' : ''}` }));
-    const approve = h('button', { class: 'main sm', text: 'Liberar aparelho', disabled: !ok });
-    approve.onclick = act(approve, async () => {
-      const b = writeBatch(db);
-      if (!bound) b.set(doc(db, 'names', r.nameId), { phone: r.phone, at: serverTimestamp() });
-      b.set(doc(db, 'members', r.id), { nameId: r.nameId, name: r.name, approvedBy: UID, at: serverTimestamp() });
-      await b.commit();
-    });
-    const reject = h('button', { class: 'danger sm', text: 'Recusar' });
-    reject.onclick = act(reject, () => deleteDoc(doc(db, 'requests', r.id)));
+    const holds = S.claims[r.nameId]?.uid === r.id;
+    const approve = h('button', { class: 'main sm', text: 'Liberar aparelho', disabled: !holds });
+    approve.onclick = act(approve, () => setDoc(doc(db, 'members', r.id), { nameId: r.nameId, name: r.name, approvedBy: UID, at: serverTimestamp() }));
+    const reject = h('button', { class: 'danger sm', text: 'Recusar e soltar o nome' });
+    reject.onclick = act(reject, () => releaseName(r.id, r.nameId, S));
     box.append(h('div', { class: 'row' },
       h('div', { class: 'info' },
         h('div', { class: 'big', text: r.name }),
-        h('div', { class: 'note', text: `${fmtPhone(r.phone)} · ${r.device || '—'} · pediu ${when(r.createdAt)}` }),
-        h('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;margin-top:8px' }, tags),
-        !ok ? h('div', { class: 'note', style: 'margin-top:6px', text: me.owner ? 'Se a pessoa trocou de número, desvincule o número antigo na aba Telefones e libere de novo.' : 'Só o dono pode trocar o número vinculado a um nome.' }) : null),
+        h('div', { class: 'note', text: `${r.device || '—'} · pediu ${when(r.createdAt)}` }),
+        h('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;margin-top:8px' },
+          holds ? h('span', { class: 'pill ok', text: '✓ Nome preso a este aparelho' }) : h('span', { class: 'pill bad', text: '✕ Este nome está preso a outro aparelho' })),
+        h('div', { class: 'note', style: 'margin-top:6px', text: 'Se não for a pessoa certa, recuse: o nome fica livre de novo.' })),
       h('div', { class: 'acts' }, approve, reject)));
   }
   return box;
@@ -489,8 +503,13 @@ function membersTab(S, me) {
   const missing = PEOPLE.filter(([id]) => !S.members.some(m => m.nameId === id)).map(p => p[1]);
   box.append(h('p', { class: 'note', style: 'margin-top:0', text: `${new Set(S.members.map(m => m.nameId)).size} de ${PEOPLE.length} pessoas com acesso.` + (missing.length ? ` Ainda sem acesso: ${missing.join(', ')}.` : '') }));
   for (const { m, r } of rows) {
-    const revoke = h('button', { class: 'danger sm', text: 'Revogar' });
-    revoke.onclick = act(revoke, () => deleteDoc(doc(db, 'members', m.id)));
+    const revoke = h('button', { class: 'danger sm', text: 'Soltar nome' });
+    let armed = false;
+    revoke.onclick = async () => {
+      if (!armed) { armed = true; revoke.textContent = 'Confirmar? Ele perde o acesso'; setTimeout(() => { armed = false; revoke.textContent = 'Soltar nome'; }, 4000); return; }
+      revoke.disabled = true;
+      try { await releaseName(m.id, m.nameId, S); } catch (e) { revoke.textContent = errMsg(e); revoke.disabled = false; }
+    };
     let mk = null;
     if (me.owner && !adminIds.has(m.id)) {
       mk = h('button', { class: 'ghost sm', text: 'Tornar admin' });
@@ -499,9 +518,10 @@ function membersTab(S, me) {
     box.append(h('div', { class: 'row' },
       h('div', { class: 'info' },
         h('div', { class: 'big' }, m.name, adminIds.has(m.id) ? h('span', { class: 'pill blue', style: 'margin-left:8px', text: 'admin' }) : null),
-        h('div', { class: 'note', text: `${r ? fmtPhone(r.phone) : '—'} · ${r?.device || '—'} · último acesso ${when(r?.lastSeen)} · liberado ${when(m.at)}` })),
+        h('div', { class: 'note', text: `${r?.device || '—'} · último acesso ${when(r?.lastSeen)} · liberado ${when(m.at)}` })),
       h('div', { class: 'acts' }, mk, revoke)));
   }
+  box.append(h('p', { class: 'note', text: '"Soltar nome" tira o acesso daquele aparelho e deixa o nome livre: use quando a pessoa trocou de celular ou limpou o navegador, ou se alguém pegou o nome errado.' }));
   return box;
 }
 
@@ -712,53 +732,28 @@ function pollEditor(p) {
   return form;
 }
 
-// ---------- Convite e participantes ----------
-function inviteTab(S, me) {
-  const code = S.invite?.code;
-  const wrap = h('div');
-  const linkBox = h('div', { class: 'box' }, h('h2', { text: 'Link de convite', style: 'margin-bottom:8px' }));
-  if (code) {
-    const link = inviteLink(code);
-    const copy = h('button', { class: 'main sm', text: 'Copiar link', onclick: async () => { try { await navigator.clipboard.writeText(link); copy.textContent = 'Copiado!'; } catch { copy.textContent = 'Selecione e copie'; } } });
-    linkBox.append(
-      h('p', { class: 'note', style: 'margin-top:0', text: 'Só quem abrir este link consegue pedir acesso. Mande só para os participantes. Quem já foi liberado entra pelo endereço normal, sem o link.' }),
-      h('span', { class: 'mono', text: link }));
-    const acts = h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, copy);
-    if (me.owner) {
-      const rot = h('button', { class: 'danger sm', text: 'Trocar link (o antigo para de funcionar)' });
-      let armed = false;
-      rot.onclick = async () => {
-        if (!armed) { armed = true; rot.textContent = 'Toque de novo para trocar'; setTimeout(() => { armed = false; rot.textContent = 'Trocar link (o antigo para de funcionar)'; }, 4000); return; }
-        rot.disabled = true;
-        try {
-          const nc = newCode(), b = writeBatch(db);
-          b.set(doc(db, 'invites', nc), { people: NAME, at: serverTimestamp() });
-          b.set(doc(db, 'config', 'invite'), { code: nc, at: serverTimestamp() });
-          b.delete(doc(db, 'invites', code));
-          await b.commit();
-        } catch (e) { rot.textContent = errMsg(e); rot.disabled = false; }
-      };
-      acts.append(rot);
-    }
-    linkBox.append(acts);
-  } else {
-    linkBox.append(h('p', { class: 'note', style: 'margin-top:0', text: me.owner ? 'Cadastre os participantes abaixo e salve: o link é criado na hora.' : 'O dono ainda não criou o link.' }));
+// ---------- Participantes ----------
+function peopleTab(S, me) {
+  const box = h('div');
+  if (!me.owner) {
+    box.append(h('div', { class: 'box' }, h('h2', { text: 'Participantes', style: 'margin-bottom:8px' }),
+      h('p', { class: 'note', style: 'margin-top:0', text: 'Só o dono edita esta lista.' }),
+      h('p', { text: PEOPLE.map(p => p[1]).join(', ') || 'Nenhum participante cadastrado ainda.' })));
+    return box;
   }
-  wrap.append(linkBox);
-  if (!me.owner) return wrap;
-
   const ta = h('textarea', { id: 'pp', rows: '12', style: 'min-height:240px', placeholder: 'Um nome por linha' });
   ta.value = PEOPLE.map(p => p[1]).join('\n');
   const err = h('div', { class: 'err', role: 'alert' });
-  const save = h('button', { type: 'submit', class: 'hot', text: code ? 'Salvar participantes' : 'Salvar e criar link' });
+  const save = h('button', { type: 'submit', class: 'hot', text: 'Salvar participantes' });
   const form = h('form', {
-    class: 'box', style: 'margin-top:18px', oninput: () => { form.dataset.dirty = '1'; },
+    class: 'box', oninput: () => { form.dataset.dirty = '1'; },
     onsubmit: async (e) => {
       e.preventDefault(); err.textContent = '';
+      const byName = Object.fromEntries(PEOPLE.map(([id, n]) => [n, id]));   // mantém o id de quem já existia
       const map = {};
       for (const line of ta.value.split('\n')) {
         const n = cleanText(line, 30); if (!n) continue;
-        const id = slug(n);
+        const id = byName[n] || slug(n);
         if (!id) return (err.textContent = `"${n}" precisa ter pelo menos uma letra ou número.`);
         if (map[id]) return (err.textContent = `"${n}" e "${map[id]}" ficam iguais. Diferencie um deles (ex.: "${n} 2").`);
         map[id] = n;
@@ -767,24 +762,16 @@ function inviteTab(S, me) {
       if (n < 2) return (err.textContent = 'Coloque pelo menos 2 participantes.');
       if (n > 60) return (err.textContent = 'No máximo 60 participantes.');
       save.disabled = true;
-      try {
-        if (code) await setDoc(doc(db, 'invites', code), { people: map, at: serverTimestamp() });
-        else {
-          const nc = newCode(), b = writeBatch(db);
-          b.set(doc(db, 'invites', nc), { people: map, at: serverTimestamp() });
-          b.set(doc(db, 'config', 'invite'), { code: nc, at: serverTimestamp() });
-          await b.commit();
-        }
-        delete form.dataset.dirty; save.textContent = 'Salvo!'; hubRender();
-      } catch (x) { err.textContent = errMsg(x); save.disabled = false; }
+      try { await setDoc(PEOPLE_DOC(), { people: map, at: serverTimestamp() }); delete form.dataset.dirty; save.textContent = 'Salvo!'; hubRender(); }
+      catch (x) { err.textContent = errMsg(x); save.disabled = false; }
     }
   },
     h('h2', { text: 'Participantes', style: 'margin-bottom:8px' }),
-    h('p', { class: 'note', style: 'margin-top:0', text: 'Um nome por linha. É essa lista que aparece para escolher na hora de pedir acesso e para montar as votações. Tirar alguém daqui não revoga o aparelho dele: use a aba Aparelhos liberados para isso.' }),
+    h('p', { class: 'note', style: 'margin-top:0', text: 'Um nome por linha. É essa lista que aparece para escolher na hora de entrar e para montar as votações. Evite renomear quem já foi liberado: para o sistema vira outra pessoa.' }),
     h('div', { class: 'field' }, h('label', { for: 'pp', text: `Nomes (${PEOPLE.length})` }), ta),
     save, err);
-  wrap.append(form);
-  return wrap;
+  box.append(form);
+  return box;
 }
 
 // ---------- Nome da competição ----------
@@ -1193,23 +1180,4 @@ function adminsTab(S) {
       h('div', { class: 'acts' }, rm)));
   }
   return h('div', {}, form, list);
-}
-
-// ---------- Telefones vinculados (só dono) ----------
-function phonesTab(S) {
-  const box = h('div', { class: 'box' }, h('p', { class: 'note', style: 'margin-top:0', text: 'O primeiro aparelho liberado de cada nome fixa o número. Depois disso, só entra com aquele nome quem informar o mesmo número. Desvincule só se a pessoa trocou de número de verdade.' }));
-  for (const [id, n] of PEOPLE) {
-    const b = S.names[id];
-    let un = null;
-    if (b) {
-      un = h('button', { class: 'danger sm', text: 'Desvincular número' });
-      let armed = false;
-      un.onclick = async () => {
-        if (!armed) { armed = true; un.textContent = 'Confirmar?'; setTimeout(() => { armed = false; un.textContent = 'Desvincular número'; }, 4000); return; }
-        un.disabled = true; try { await deleteDoc(doc(db, 'names', id)); } catch (e) { un.textContent = errMsg(e); }
-      };
-    }
-    box.append(h('div', { class: 'row' }, h('div', { class: 'info' }, h('div', { class: 'big', text: n }), h('div', { class: 'note', text: b ? fmtPhone(b.phone) : 'Nenhum número vinculado ainda' })), h('div', { class: 'acts' }, un)));
-  }
-  return box;
 }
