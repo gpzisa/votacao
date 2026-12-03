@@ -11,7 +11,7 @@ import {
 
 // ---------- Pessoas (precisa bater com a lista em firestore.rules) ----------
 const NAMES = ['Vilela', 'Flávio', 'Brum', 'Claudio', 'Ednaldo', 'Felipe', 'Felipe twink', 'John', 'JV', 'Kaíki',
-  'Luís kayky', 'Mineiro', 'Natanael', 'Nicolas', 'Paulo', 'Pedro', 'Kalleb', 'Barroso', 'Vitor', 'Weslley', 'Gustavo'];
+  'Luís kayky', 'Mineiro', 'Natanael', 'Nicolas', 'Paulo', 'Pedro', 'Kalleb', 'Barroso', 'Vitor', 'Weslley', 'Gustavo', 'Andrey'];
 const slug = (s) => String(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const PEOPLE = NAMES.map(n => [slug(n), n]).sort((a, b) => a[1].localeCompare(b[1], 'pt-BR'));   // [[id, nome], ...]
 const NAME = Object.fromEntries(PEOPLE);                                                           // id -> nome
@@ -713,6 +713,51 @@ function clearVoteSubs() { for (const u of voteSubs.values()) u(); voteSubs.clea
 const DRAFT_KEY = 'vg-frases';
 function loadDraft() { try { const v = JSON.parse(localStorage.getItem(DRAFT_KEY) || '[]'); return Array.isArray(v) ? v.filter(x => x && typeof x.text === 'string' && NAME[x.by]) : []; } catch { return []; } }
 function saveDraft(list) { try { localStorage.setItem(DRAFT_KEY, JSON.stringify(list)); } catch { /* ok */ } }
+// Apelidos que o admin já identificou (ex.: "Vilelão" -> vilela), guardados neste aparelho
+const ALIAS_KEY = 'vg-apelidos';
+function loadAliases() { try { const v = JSON.parse(localStorage.getItem(ALIAS_KEY) || '{}'); return v && typeof v === 'object' ? v : {}; } catch { return {}; } }
+function saveAliases(a) { try { localStorage.setItem(ALIAS_KEY, JSON.stringify(a)); } catch { /* ok */ } }
+
+// "Nome: frase" (ou "Nome - frase"), uma por linha
+function parseBulk(text) {
+  const rows = [], bad = [];
+  text.split('\n').forEach((raw, i) => {
+    const line = raw.trim(); if (!line) return;
+    const m = line.match(/^(.{1,40}?)\s*[:\-–—]\s*(.+)$/);
+    const phrase = m ? cleanText(m[2].replace(/^["“”']+|["“”']+$/g, ''), 200) : '';
+    if (!m || !phrase || !slug(m[1])) { bad.push(i + 1); return; }
+    rows.push({ who: cleanText(m[1], 40), text: phrase });
+  });
+  return { rows, bad };
+}
+
+// Janela para identificar nomes que não estão na lista
+function identifyDialog(unknown, counts) {
+  return new Promise((resolve) => {
+    const prev = document.activeElement;
+    const selects = unknown.map(name => h('select', { 'aria-label': `Quem é ${name}` },
+      h('option', { value: '', text: 'Escolha o participante…' }),
+      ...PEOPLE.map(([id, n]) => h('option', { value: id, text: n })),
+      h('option', { value: '__skip', text: 'Não adicionar essas frases' })));
+    const err = h('div', { class: 'err', role: 'alert' });
+    const close = (v) => { overlay.remove(); document.removeEventListener('keydown', onKey); prev?.focus?.(); resolve(v); };
+    const onKey = (e) => { if (e.key === 'Escape') close(null); };
+    const ok = h('button', { type: 'button', class: 'hot', text: 'Confirmar' });
+    ok.onclick = () => {
+      if (selects.some(s => !s.value)) { err.textContent = 'Escolha quem é cada um (ou "Não adicionar").'; return; }
+      close(Object.fromEntries(unknown.map((n, i) => [n, selects[i].value])));
+    };
+    const box = h('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'idt' },
+      h('h2', { id: 'idt', text: 'Quem é quem?', style: 'margin-bottom:8px' }),
+      h('p', { class: 'note', style: 'margin-top:0', text: unknown.length > 1 ? 'Esses nomes não estão na lista de participantes. Diga quem é cada um:' : 'Esse nome não está na lista de participantes. Diga quem é:' }),
+      ...unknown.map((n, i) => h('div', { class: 'field' }, h('label', { text: `“${n}” (${counts[n]} frase${counts[n] > 1 ? 's' : ''})` }), selects[i])),
+      h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, ok, h('button', { type: 'button', class: 'ghost', text: 'Cancelar', onclick: () => close(null) })), err);
+    const overlay = h('div', { class: 'overlay', onclick: (e) => { if (e.target === overlay) close(null); } }, box);
+    document.body.append(overlay);
+    document.addEventListener('keydown', onKey);
+    selects[0]?.focus();
+  });
+}
 
 // Divide em cards de 4 a 5 frases, sem a mesma pessoa duas vezes no mesmo card
 function groupPhrases(items) {
@@ -851,6 +896,8 @@ function tourSetupForm() {
   const phrase = h('textarea', { id: 'tf', rows: '2', maxlength: '200', placeholder: 'Escreva a frase…' });
   const who = h('select', { id: 'tw', 'aria-label': 'Quem disse' }, h('option', { value: '', text: 'Quem disse?' }), ...PEOPLE.map(([id, n]) => h('option', { value: id, text: n })));
   const add = h('button', { type: 'button', class: 'main', text: 'Adicionar frase' });
+  const bulk = h('textarea', { id: 'tb', rows: '6', placeholder: 'Uma frase por linha, no formato\nNome: frase\nOutro nome: outra frase' });
+  const addAll = h('button', { type: 'button', class: 'main', text: 'Adicionar todas' });
   const listBox = h('div');
   const dl = deadlineInput('td', Date.now() + 24 * 3600e3);
   const err = h('div', { class: 'err', role: 'alert' });
@@ -858,7 +905,7 @@ function tourSetupForm() {
   let groups = null;
   const shuffleBtn = h('button', { type: 'button', class: 'main', text: 'Embaralhar' });
   const create = h('button', { type: 'submit', class: 'hot', text: 'Criar cards e abrir votação', style: 'display:none' });
-  const mark = () => { if (list.length || phrase.value) form.dataset.dirty = '1'; else delete form.dataset.dirty; };
+  const mark = () => { if (list.length || phrase.value || bulk.value) form.dataset.dirty = '1'; else delete form.dataset.dirty; };
   const resetShuffle = () => { groups = null; create.style.display = 'none'; preview.replaceChildren(); shuffleBtn.textContent = 'Embaralhar'; };
   function paintList() {
     const count = {}; for (const x of list) count[x.by] = (count[x.by] || 0) + 1;
@@ -878,6 +925,28 @@ function tourSetupForm() {
     list.push({ text, by: who.value }); saveDraft(list);
     phrase.value = ''; who.value = ''; resetShuffle(); paintList(); mark(); phrase.focus();
   };
+  addAll.onclick = async () => {
+    err.textContent = '';
+    const { rows, bad } = parseBulk(bulk.value);
+    if (!rows.length) return (err.textContent = bad.length ? 'Nenhuma linha no formato "Nome: frase".' : 'Cole as frases primeiro.');
+    const aliases = loadAliases();
+    const resolve = (who) => { const id = slug(who); return NAME[id] ? id : (aliases[id] && (aliases[id] === '__skip' || NAME[aliases[id]]) ? aliases[id] : null); };
+    const counts = {};
+    for (const r of rows) if (!resolve(r.who)) counts[r.who] = (counts[r.who] || 0) + 1;
+    const unknown = Object.keys(counts);
+    if (unknown.length) {
+      const picked = await identifyDialog(unknown, counts);
+      if (!picked) return;
+      for (const [n, id] of Object.entries(picked)) aliases[slug(n)] = id;
+      saveAliases(aliases);
+    }
+    let added = 0, skipped = 0;
+    for (const r of rows) { const id = resolve(r.who); if (id && id !== '__skip') { list.push({ text: r.text, by: id }); added++; } else skipped++; }
+    saveDraft(list); bulk.value = ''; resetShuffle(); paintList(); mark();
+    err.textContent = '';
+    bulkMsg.textContent = `${added} frase${added === 1 ? '' : 's'} adicionada${added === 1 ? '' : 's'}.` + (skipped ? ` ${skipped} ${skipped === 1 ? 'ficou' : 'ficaram'} de fora.` : '') + (bad.length ? ` ${bad.length === 1 ? 'Linha ignorada' : 'Linhas ignoradas'} (fora do formato): ${bad.join(', ')}.` : '');
+  };
+  const bulkMsg = h('div', { class: 'note', role: 'status', style: 'margin-top:6px' });
   function doShuffle() {
     err.textContent = '';
     if (list.length < 4) { err.textContent = 'Adicione pelo menos 4 frases.'; return; }
@@ -918,6 +987,9 @@ function tourSetupForm() {
     h('div', { class: 'field' }, h('label', { for: 'tf', text: 'Frase' }), phrase),
     h('div', { class: 'field' }, h('label', { for: 'tw', text: 'Quem disse' }), who),
     h('div', { style: 'margin-bottom:18px' }, add),
+    h('details', { class: 'bulk' }, h('summary', { text: 'Colar várias frases de uma vez' }),
+      h('div', { class: 'field', style: 'margin-top:12px' }, h('label', { for: 'tb', text: 'Frases (uma por linha: "Nome: frase")' }), bulk),
+      addAll, bulkMsg),
     h('div', { style: 'margin-bottom:18px' }, listBox),
     h('div', { class: 'field' }, h('label', { for: 'td', text: 'Votação dos cards termina em' }), dl),
     h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px' }, shuffleBtn, create), err, preview);
