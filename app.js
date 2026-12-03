@@ -981,7 +981,7 @@ function tournamentTab(S, me) {
 const body_has_dirty = () => !!document.querySelector('#app form[data-dirty]');
 
 function tourSetupForm() {
-  const ta = h('textarea', { id: 'tf', rows: '12', style: 'min-height:240px', placeholder: 'Vilela: chegou atrasado e ainda reclamou do horário\nBrum: isso aí é só fase\n...' });
+  const ta = h('textarea', { id: 'tf', rows: '12', style: 'min-height:240px', placeholder: 'Fulano: frase que ele disse\nCiclano: outra frase\n...' });
   const dl = deadlineInput('td', Date.now() + 24 * 3600e3);
   const err = h('div', { class: 'err', role: 'alert' });
   const preview = h('div');
