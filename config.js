@@ -1,4 +1,4 @@
-// Configuração do projeto Firebase "votacao-da-galera".
+// Configuração do projeto Firebase da Votação.
 // Isso NÃO é senha: é público por natureza. Quem protege os dados são as regras do firestore.rules.
 export const firebaseConfig = {
   apiKey: "AIzaSyC1M2ZYJb2i6Sa2kg5Onch8jpDCZLjqkvk",
